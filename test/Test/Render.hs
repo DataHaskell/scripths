@@ -77,7 +77,7 @@ renderTests =
             , testCase "an operator containing <- is not a bind" $
                 kindOf "v1 <-> v2" @?= Just KAction
             , testCase "defining an operator containing <- is not a bind" $
-                kindOf "(<->) = undefined" @?= Just KAction
+                kindOf "(<->) = undefined" @?= Just KDeclaration
             ]
         , testGroup
             "bindStatementBody: the expression a bind runs"
@@ -459,6 +459,25 @@ renderTests =
                             , HaskellLine "f x = x + 1"
                             ]
                 length (splitBlocks result) @?= 1
+            , testCase "combined type sig + definitions stays together" $ do
+                let result =
+                        toGhciScript
+                            [ HaskellLine "a, b :: Int"
+                            , HaskellLine "a = 1"
+                            , HaskellLine "b = 2"
+                            ]
+                splitBlocks result @?= [["a, b :: Int", "a = 1", "b = 2"]]
+            , testCase "operator type sig + definition stays together" $ do
+                let result =
+                        toGhciScript
+                            [ HaskellLine "(<+>), plus :: Int -> Int -> Int"
+                            , HaskellLine "(<+>) = (+)"
+                            , HaskellLine "plus = (+)"
+                            ]
+                length (splitBlocks result) @?= 1
+            , testCase "combined type sig is a declaration" $
+                [k | PUnit k _ <- toPieces [HaskellLine "x,y :: Double"]]
+                    @?= [KDeclaration]
             , testCase "comment + type sig + guarded body + where stays together" $ do
                 let result =
                         toGhciScript

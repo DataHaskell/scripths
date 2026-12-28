@@ -1,6 +1,19 @@
 # Revision history for scripths
 
 
+## 0.5.6.0 -- 2026-12-28
+* Type signatures naming several variables (`a, b :: Int`) or operators
+  (`(<+>), plus :: Int -> Int -> Int`) are recognised as declarations, so they
+  merge with their bindings instead of failing with "lacks an accompanying
+  binding". Operator definitions (`(<+>) = (+)`) are declarations too.
+* Multi-line top-level `let` blocks work: the `let` is dropped and the block is
+  shifted left to its layout column, so the bindings become ordinary
+  declarations (in GHCi and in compiled cells). A multi-line `let … in …`
+  expression is left untouched.
+* Scripts under a path with an all-digit directory (e.g. `/tmp/test-1000/`)
+  no longer produce an invalid cabal package name.
+* Add allow newer as a package directive
+
 ## 0.5.5.0 -- 2026-08-15
 * An untagged code fence (bare ```` ``` ````) is no longer a code block: it
   stays prose, verbatim. Only fences with an explicit language tag parse as

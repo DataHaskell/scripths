@@ -21,7 +21,7 @@ module ScriptHs.Run (
 
 import Control.Monad (filterM, when)
 import Data.Bits (xor)
-import Data.Char (isAlphaNum, isAscii, ord)
+import Data.Char (isAlpha, isAlphaNum, isAscii, ord)
 import Data.List (foldl', intercalate, nub)
 import Data.Maybe (listToMaybe)
 import qualified Data.Text as T
@@ -157,7 +157,8 @@ warnUnknownKeys keys =
 {- | Turn an /absolute/ script path into a valid, collision-free cabal package
 name (also used as the @~\/.scripths@ subdir). Only ASCII alphanumerics survive —
 other characters (incl. non-ASCII letters cabal would reject) become @-@, runs of
-@-@ collapse, and leading\/trailing @-@ are stripped. A readable stem alone would
+@-@ collapse, leading\/trailing @-@ are stripped, and components without a
+letter (which cabal rejects) are dropped. A readable stem alone would
 collide (@foo.md@ and @foo-md@ both sanitise to @foo-md@) and could be empty, so
 a stable hash of the full path is appended after an @-h@ marker — distinct paths
 never share a project dir, and the trailing component always begins with a letter
@@ -166,7 +167,15 @@ never share a project dir, and the trailing component always begins with a lette
 deriveProjectName :: FilePath -> String
 deriveProjectName path = stem ++ "-h" ++ pathHash path
   where
-    sanitised = trimDash (collapseDashes (map asciiAlnumOrDash path))
+    sanitised =
+        intercalate "-" . filter (any isAlpha) . splitDashes $
+            trimDash (collapseDashes (map asciiAlnumOrDash path))
+    -- cabal rejects a name component with no letter (e.g. the @1000@ in
+    -- @/tmp/user-1000/x.md@), so all-digit components are dropped; the
+    -- path hash still keeps distinct paths apart.
+    splitDashes xs = case break (== '-') xs of
+        (w, []) -> [w]
+        (w, _ : rest) -> w : splitDashes rest
     stem = if null sanitised then "scripths-script" else sanitised
     asciiAlnumOrDash c = if isAscii c && isAlphaNum c then c else '-'
     collapseDashes ('-' : xs) = '-' : collapseDashes (dropWhile (== '-') xs)
@@ -213,6 +222,7 @@ ensureProject opts userCwd scriptAbsPath meta scriptCode renderedBody = do
             (metaSourceRepos meta)
             (metaExtraLibDirs meta)
             (metaExtraIncludeDirs meta)
+            (metaAllowNewer meta)
         )
     -- A local package only imports if its name is also a build-depend; collect
     -- the names so renderCabalFile can add them (and warn on dirs without one).
@@ -271,12 +281,13 @@ build-info dirs are not applied when cabal configures a /dependency/ — a nativ
 library like OpenCASCADE is found only when its own package gets the search path.
 -}
 renderCabalProject ::
-    [FilePath] -> [SourceRepoPin] -> [T.Text] -> [T.Text] -> T.Text
-renderCabalProject localPkgs repos libDirs incDirs =
+    [FilePath] -> [SourceRepoPin] -> [T.Text] -> [T.Text] -> [T.Text] -> T.Text
+renderCabalProject localPkgs repos libDirs incDirs allowNewer =
     T.unlines $
         [managedSentinel, "packages: ."]
             ++ map (\p -> "          " <> T.pack p) localPkgs
             ++ concatMap renderRepo repos
+            ++ ["allow-newer: " <> T.intercalate ", " allowNewer | not (null allowNewer)]
             ++ packageStar
   where
     packageStar

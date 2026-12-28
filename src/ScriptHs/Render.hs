@@ -214,13 +214,35 @@ startsWithDeclKeyword t =
         (`T.isPrefixOf` T.stripStart t)
         ["data ", "newtype ", "type ", "class ", "instance ", "default "]
 
+{- | A type signature: one or more comma-separated variables (identifiers or
+parenthesised operators) followed by @::@, e.g. @f :: Int@, @a, b :: Int@ or
+@(<+>), plus :: Int -> Int -> Int@.
+-}
 isTypeSig :: Text -> Bool
-isTypeSig t = case afterLeadIdent t of
+isTypeSig t = case afterSigVars t of
     Just rest -> "::" `T.isPrefixOf` T.stripStart rest
     Nothing -> False
 
+-- | Parse a comma-separated list of signature variables; return what follows.
+afterSigVars :: Text -> Maybe Text
+afterSigVars t = afterSigVar t >>= more
+  where
+    more rest = case T.uncons (T.stripStart rest) of
+        Just (',', r) -> afterSigVar r >>= more
+        _ -> Just rest
+
+-- | A single signature variable: a lowercase identifier or @(op)@.
+afterSigVar :: Text -> Maybe Text
+afterSigVar t = maybe (afterParenOp t) Just (afterLeadIdent t)
+
+afterParenOp :: Text -> Maybe Text
+afterParenOp t = do
+    r <- T.stripPrefix "(" (T.stripStart t)
+    let (op, r') = T.span isSymbolChar (T.stripStart r)
+    if T.null op then Nothing else T.stripPrefix ")" (T.stripStart r')
+
 isValueBinding :: Text -> Bool
-isValueBinding t = maybe False hasTopLevelEquals (afterLeadIdent t)
+isValueBinding t = maybe False hasTopLevelEquals (afterSigVar t)
 
 {- | A line like @isPrime n@ — identifier + args, no @=@ / @::@ / @<-@ on
 this line. Only counts as a declaration when accompanied by indented
@@ -598,11 +620,20 @@ renderCabalScriptHeader meta =
             ++ ["extra-include-dirs: " <> commaList incDirs | not (null incDirs)]
             ++ map renderRepo (metaSourceRepos meta)
             ++ ["-}"]
+            ++ projectBlock
   where
     exts' = dedup (metaExts meta)
     opts' = dedup (metaGhcOptions meta ++ ["-Wno-unused-imports"])
     libDirs = dedup (metaExtraLibDirs meta)
     incDirs = dedup (metaExtraIncludeDirs meta)
+    allowNewer = dedup (metaAllowNewer meta)
+    projectBlock
+        | null allowNewer = []
+        | otherwise =
+            [ "{- project:"
+            , "allow-newer: " <> commaList allowNewer
+            , "-}"
+            ]
     commaList = T.intercalate ", "
     renderRepo r =
         T.unwords $

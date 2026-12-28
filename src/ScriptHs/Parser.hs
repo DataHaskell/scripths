@@ -83,6 +83,8 @@ data CabalMeta = CabalMeta
     -}
     , metaSourceRepos :: [SourceRepoPin]
     -- ^ Pinned git packages from @source-repository-package@ directives.
+    , metaAllowNewer :: [Text]
+    -- ^ Upper-bound relaxations from @allow-newer@ directives (e.g. @pkg:dep@ or @all@).
     , metaUnknownKeys :: [Text]
     -- ^ Unrecognised @-- cabal:@ directive keys (surfaced as warnings).
     }
@@ -98,11 +100,12 @@ instance Semigroup CabalMeta where
             , metaExtraIncludeDirs = metaExtraIncludeDirs a <> metaExtraIncludeDirs b
             , metaPackages = metaPackages a <> metaPackages b
             , metaSourceRepos = metaSourceRepos a <> metaSourceRepos b
+            , metaAllowNewer = metaAllowNewer a <> metaAllowNewer b
             , metaUnknownKeys = metaUnknownKeys a <> metaUnknownKeys b
             }
 
 instance Monoid CabalMeta where
-    mempty = CabalMeta [] [] [] [] [] [] [] []
+    mempty = CabalMeta [] [] [] [] [] [] [] [] []
 
 {- | A git @source-repository-package@ pin, declared with
 
@@ -161,7 +164,7 @@ the stream but the numbering of the survivors is preserved). Used to emit
 parseScriptNumbered :: Text -> (ScriptFile, [(Int, Line)])
 parseScriptNumbered input =
     let numberedRaw = zip [1 ..] (T.lines input)
-        afterTag = dropLeadingVersionTag numberedRaw
+        afterTag = flattenTopLevelLets (dropLeadingVersionTag numberedRaw)
         parsed = [(i, parseLine t) | (i, t) <- afterTag]
         metas = [m | (_, RawCabalMeta m) <- parsed]
         compileDir = case [d | (_, RawCompile d) <- parsed] of
@@ -234,6 +237,7 @@ parseCabalMeta line = do
                 "packages" -> emptyCabal{metaPackages = items}
                 "source-repository-package" ->
                     emptyCabal{metaSourceRepos = maybeToList (parseSourceRepo value)}
+                "allow-newer" -> emptyCabal{metaAllowNewer = items}
                 other -> emptyCabal{metaUnknownKeys = [other]}
         _ -> Nothing
   where
@@ -261,19 +265,75 @@ parseCodeLine line
     | Just cmd <- parseGhciCommand line = GhciCommand cmd
     | Just pragma <- parsePragma line = Pragma pragma
     | Just imp <- parseImport line = Import imp
-    | Just stripped <- stripTopLevelLet line = HaskellLine stripped
     | otherwise = HaskellLine (rewriteSplice line)
 
-{- | Strip @let@ from top-level bindings.
-  GHCi's @:{...}@ blocks don't support @let@ at the top level.
-  Preserves @let ... in ...@ expressions and indented @let@ (inside do/where).
+{- | Turn top-level @let@ statements into plain declarations, so they merge
+with neighbouring declarations in GHCi and become top-level declarations in a
+compiled module.
+
+A single-line @let x = 1@ becomes @x = 1@. A layout block
+
+@
+let a, b :: Int
+    a = 1
+    b = 2
+@
+
+has its @let@ removed and every line of the block shifted left by the layout
+column (the column of the first binding), so bindings land at column 0 and
+deeper continuation lines keep their relative indentation — preserving layout
+semantics. A @let … in …@ expression (on one line, or with an @in@ line after
+the block) and an indented @let@ (inside @do@\/@where@) are left untouched.
+Line counts are preserved (a bare @let@ lead becomes a blank line).
 -}
-stripTopLevelLet :: Text -> Maybe Text
-stripTopLevelLet line = do
-    rest <- T.stripPrefix "let " line
-    if " in " `T.isInfixOf` rest
-        then Nothing
-        else Just rest
+flattenTopLevelLets :: [(Int, Text)] -> [(Int, Text)]
+flattenTopLevelLets [] = []
+flattenTopLevelLets ((i, t) : rest)
+    | Just body <- letBody t
+    , not (" in " `T.isInfixOf` body)
+    , Just col <- layoutColumn body rest
+    , (block, rest') <- spanLayoutBlock col rest
+    , not (startsWithIn rest') =
+        (i, T.stripStart body)
+            : [(j, dedent col l) | (j, l) <- block]
+            ++ flattenTopLevelLets rest'
+    | otherwise = (i, t) : flattenTopLevelLets rest
+  where
+    letBody l
+        | l == "let" = Just ""
+        | otherwise = T.stripPrefix "let " l
+    -- The binding column: after @let@ on the lead line, or (for a bare
+    -- @let@) the indentation of the next non-blank line.
+    layoutColumn body ls
+        | not (T.null (T.strip body)) =
+            Just (4 + T.length (T.takeWhile (== ' ') body))
+        | otherwise = case dropWhile (isBlankLine . snd) ls of
+            ((_, l) : _) | n <- leadingSpaces l, n > 0 -> Just n
+            _ -> Nothing
+    dedent col l
+        | isBlankLine l = l
+        | otherwise = T.drop col l
+    startsWithIn ls = case dropWhile (isBlankLine . snd) ls of
+        ((_, l) : _) -> case T.words l of
+            ("in" : _) -> True
+            _ -> False
+        [] -> False
+
+{- | The lines belonging to a layout block at column @col@: each indented by at
+least @col@ spaces, with interior (but not trailing) blank lines.
+-}
+spanLayoutBlock :: Int -> [(Int, Text)] -> ([(Int, Text)], [(Int, Text)])
+spanLayoutBlock col ls =
+    let (blanks, afterBlanks) = span (isBlankLine . snd) ls
+     in case afterBlanks of
+            (x@(_, l) : more)
+                | leadingSpaces l >= col ->
+                    let (block, rest) = spanLayoutBlock col more
+                     in (blanks ++ x : block, rest)
+            _ -> ([], ls)
+
+leadingSpaces :: Text -> Int
+leadingSpaces = T.length . T.takeWhile (== ' ')
 
 isBlankLine :: Text -> Bool
 isBlankLine = T.null . T.strip

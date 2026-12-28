@@ -11,6 +11,7 @@ import Test.Tasty.HUnit (
 import qualified Data.Text as T
 import ScriptHs.Parser (
     CabalMeta (
+        metaAllowNewer,
         metaDeps,
         metaExtraIncludeDirs,
         metaExtraLibDirs,
@@ -24,6 +25,7 @@ import ScriptHs.Parser (
     ScriptFile (scriptLines, scriptMeta),
     SourceRepoPin (..),
     parseScript,
+    parseScriptNumbered,
  )
 
 parseTests :: TestTree
@@ -116,6 +118,13 @@ parseTests =
             , testCase "packages directive lists extra local package dirs" $ do
                 let sf = parseScript "-- cabal: packages: ../th, ../persistent\n"
                 (metaPackages . scriptMeta) sf @?= ["../th", "../persistent"]
+            , testCase "allow-newer directive lists upper-bound relaxations" $ do
+                let sf =
+                        parseScript
+                            "-- cabal: allow-newer: reanimate-svg:transformers, reanimate:aeson\n-- cabal: allow-newer: *:mtl\n"
+                (metaAllowNewer . scriptMeta) sf
+                    @?= ["reanimate-svg:transformers", "reanimate:aeson", "*:mtl"]
+                (metaUnknownKeys . scriptMeta) sf @?= []
             , testCase "extra-lib-dirs directive lists native library search paths" $ do
                 let sf = parseScript "-- cabal: extra-lib-dirs: /opt/homebrew/lib, /usr/local/lib\n"
                 (metaExtraLibDirs . scriptMeta) sf @?= ["/opt/homebrew/lib", "/usr/local/lib"]
@@ -242,6 +251,38 @@ parseTests =
                         a @?= "x = 1"
                         b @?= "y = 2"
                     other -> assertFailure $ "expected two stripped lets, got: " ++ show other
+            , testCase "let layout block flattened to column 0" $ do
+                let sf = parseScript (T.unlines ["let a, b :: Int", "    a = 1", "    b = 2"])
+                scriptLines sf
+                    @?= [HaskellLine "a, b :: Int", HaskellLine "a = 1", HaskellLine "b = 2"]
+            , testCase "let block keeps deeper continuations relative" $ do
+                let input =
+                        T.unlines
+                            [ "let f :: Int -> Int"
+                            , "    f n"
+                            , "      | n > 0 = n"
+                            , ""
+                            , "      | otherwise = 0"
+                            , "x = f 1"
+                            ]
+                scriptLines (parseScript input)
+                    @?= [ HaskellLine "f :: Int -> Int"
+                        , HaskellLine "f n"
+                        , HaskellLine "  | n > 0 = n"
+                        , Blank
+                        , HaskellLine "  | otherwise = 0"
+                        , HaskellLine "x = f 1"
+                        ]
+            , testCase "bare let lead becomes blank, bindings dedented" $
+                scriptLines (parseScript (T.unlines ["let", "  x = 1", "  y = 2"]))
+                    @?= [Blank, HaskellLine "x = 1", HaskellLine "y = 2"]
+            , testCase "multi-line let ... in expression untouched" $ do
+                let input = T.unlines ["let x = 1", "    y = 2", " in x + y"]
+                scriptLines (parseScript input)
+                    @?= [HaskellLine "let x = 1", HaskellLine "    y = 2", HaskellLine " in x + y"]
+            , testCase "let block preserves line numbers" $ do
+                let (_, nls) = parseScriptNumbered (T.unlines ["let e :: Int", "    e = 5", "", "print e"])
+                map fst nls @?= [1, 2, 3, 4]
             , testCase "let-in NOT stripped" $ do
                 let sf = parseScript "let x = 1 in x + 1\n"
                 case scriptLines sf of
