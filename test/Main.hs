@@ -2,7 +2,11 @@ module Main (main) where
 
 import Test.Tasty (defaultMain, testGroup)
 
+import Test.CLI (cliTests)
 import Test.Compiled (compiledTests)
+import Test.Diagnostic (diagnosticTests)
+import Test.Discovery (discoveryTests)
+import Test.Import (importTests)
 import Test.Integration (integrationTests)
 import Test.Markdown (markdownTests)
 import Test.Notebook (notebookTests)
@@ -17,8 +21,12 @@ main =
     defaultMain $
         testGroup
             "ScriptHs"
-            [ parseTests
+            [ cliTests
+            , diagnosticTests
+            , discoveryTests
+            , parseTests
             , compiledTests
+            , importTests
             , renderTests
             , markdownTests
             , notebookTests
