@@ -1,5 +1,30 @@
-module ScriptHs.Notebook where
+{-# LANGUAGE OverloadedStrings #-}
 
+module ScriptHs.Notebook (
+    IndexedSegments,
+    IndexedBlocks,
+    runNotebook,
+    runNotebookContents,
+    processNotebook,
+    executeNotebook,
+    validatePortableNotebook,
+    stripBom,
+    executeCodeCells,
+    makeNonce,
+    scrubCellOutput,
+    addOutputToSegments,
+    mkIndexedCodeSegments,
+    parseBlocks,
+    generatedMarkedScript,
+    markerStatement,
+    splitByMarkers,
+    mkMarker,
+    isHaskell,
+    isPython,
+    fenceLanguage,
+) where
+
+import Control.Monad (when)
 import Data.Bifunctor (Bifunctor (second))
 import Data.Bits (xor)
 import Data.Char (ord)
@@ -10,7 +35,15 @@ import qualified Data.Text.IO as TIO
 import Data.Word (Word32)
 import Numeric (showHex)
 import System.CPUTime (getCPUTime)
+import System.Exit (ExitCode (..), exitWith)
+import System.IO (stderr)
 
+import ScriptHs.Diagnostic (
+    CellResult (..),
+    RunResult (..),
+    RunStatus (..),
+    renderDiagnosticText,
+ )
 import ScriptHs.Markdown (
     CodeOutput (..),
     MimeType (..),
@@ -25,10 +58,16 @@ import ScriptHs.Parser (
     ScriptFile (..),
     mergeMetas,
     parseScript,
+    parseScriptNumbered,
  )
 import ScriptHs.Render (lineText)
 import ScriptHs.Repl (scripthsIO, scrubInternalNames)
-import ScriptHs.Run (RunOptions, runScriptCapture)
+import ScriptHs.Run (
+    RunOptions (..),
+    executeCells,
+    runScriptCapture,
+    writeFileAtomic,
+ )
 import ScriptHs.Version (TagStyle (NotebookTag), stampVersion)
 
 type IndexedSegments = [(Int, Segment)]
@@ -36,36 +75,133 @@ type IndexedBlocks = [(Int, [Line])]
 
 {- | Run a notebook. Output streamed to stdout is left as-is so pipelines stay
 clean; output written to a file (@-o@ or @--in-place@) is stamped with the
-current scripths version tag at the top.
+current scripths version tag at the top and written atomically so an
+interrupted or failed write preserves the original bytes (R6).
 -}
 runNotebook ::
     RenderOptions -> RunOptions -> FilePath -> Maybe FilePath -> IO ()
 runNotebook renderOpts opts path outputPath = do
-    contents <- stripBom <$> TIO.readFile path
-    outputMd <- processNotebook renderOpts opts path contents
-    case outputPath of
-        Nothing -> TIO.putStr outputMd
-        Just output -> TIO.writeFile output (stampVersion NotebookTag outputMd)
+    rawContents <- TIO.readFile path
+    runNotebookContents renderOpts opts path rawContents outputPath
+
+-- | Like 'runNotebook', using already-read notebook contents (avoids re-reading non-seekable inputs).
+runNotebookContents ::
+    RenderOptions -> RunOptions -> FilePath -> Text -> Maybe FilePath -> IO ()
+runNotebookContents renderOpts opts path rawContents outputPath = do
+    let contents = stripBom rawContents
+    when (roStrict opts) $
+        case validatePortableNotebook contents of
+            Left reasons -> do
+                mapM_
+                    (\r -> TIO.hPutStrLn stderr ("scripths: unsupported replay feature: " <> r))
+                    reasons
+                exitWith (ExitFailure 2)
+            Right () -> pure ()
+    (res, outputMd) <- executeNotebook renderOpts opts path contents
+    if roStrict opts && rrExitCode res /= 0
+        then do
+            mapM_
+                (mapM_ (TIO.hPutStr stderr . renderDiagnosticText) . crDiagnostics)
+                (rrCells res)
+            case rrError res of
+                Just err -> TIO.hPutStrLn stderr ("scripths: " <> err)
+                Nothing -> pure ()
+            exitWith (ExitFailure (rrExitCode res))
+        else case outputPath of
+            Nothing -> TIO.putStr outputMd
+            Just output -> writeFileAtomic output (stampVersion NotebookTag outputMd)
+
+{- | Validate that a Markdown document does not depend on unavailable features
+(widgets, executable Python cells, native @-- compile@ cells, or reactive
+scheduling) before strict portable replay (R6). Ordinary illustrative code
+fences (e.g. @\`\`\`python@, @\`\`\`sh@, @\`\`\`json@) remain inert and pass.
+-}
+validatePortableNotebook :: Text -> Either [Text] ()
+validatePortableNotebook contents =
+    let segs = parseMarkdown contents
+        proseIssues = concatMap checkProse [t | Prose t <- segs]
+        blockIssues = concatMap checkBlock [(lang, code) | CodeBlock lang code _ <- segs]
+        allIssues = proseIssues ++ blockIssues
+     in if null allIssues then Right () else Left allIssues
+  where
+    checkProse t =
+        [ "reactive scheduling marker"
+        | "<!-- sabela:reactive" `T.isInfixOf` t
+            || "<!-- scripths:reactive" `T.isInfixOf` t
+        ]
+            ++ [ "interactive widget marker"
+               | "<!-- sabela:widget" `T.isInfixOf` t || "<!-- scripths:widget" `T.isInfixOf` t
+               ]
+    checkBlock (lang, code)
+        | isHaskell lang =
+            [ "reactive directive (-- reactive:)"
+            | any (T.isPrefixOf "-- reactive:" . T.stripStart) (T.lines code)
+            ]
+        | isExecutablePython lang =
+            ["executable Python cell (" <> T.strip lang <> ")"]
+        | otherwise = []
+
+isExecutablePython :: Text -> Bool
+isExecutablePython lang =
+    let low = T.toLower (T.strip lang)
+     in isPython lang && (":exec" `T.isInfixOf` low || ":run" `T.isInfixOf` low)
 
 -- | Drop a leading UTF-8 BOM so it never sits in front of the version tag.
 stripBom :: Text -> Text
 stripBom t = fromMaybe t (T.stripPrefix "\65279" t)
 
+{- | Execute a notebook via the unified structured execution engine, returning
+both the structured 'RunResult' and the reassembled Markdown document.
+-}
+executeNotebook ::
+    RenderOptions -> RunOptions -> FilePath -> Text -> IO (RunResult, Text)
+executeNotebook renderOpts opts notebookPath contents = do
+    let indexedSegments = zip [0 ..] (parseMarkdown contents)
+        hsBlocks =
+            [ (i, parseScriptNumbered code)
+            | (i, CodeBlock lang code _) <- indexedSegments
+            , isHaskell lang
+            ]
+    if null hsBlocks
+        then
+            let emptyRes =
+                    RunResult
+                        { rrStatus = RunOk
+                        , rrExitCode = 0
+                        , rrPackages = []
+                        , rrCells = []
+                        , rrDurationMs = 0
+                        , rrTruncated = False
+                        , rrError = Nothing
+                        }
+             in pure (emptyRes, contents)
+        else do
+            let meta = mergeMetas [scriptMeta sf | (_, (sf, _)) <- hsBlocks]
+                cells =
+                    [ (T.pack (show i), numbered)
+                    | (i, (_, numbered)) <- hsBlocks
+                    ]
+            res <- executeCells opts notebookPath meta cells
+            let outputs =
+                    [ (i, renderCellForMarkdown cr)
+                    | ((i, _), cr) <- zip hsBlocks (rrCells res)
+                    ]
+                blocksWithOutput = addOutputToSegments outputs indexedSegments
+            pure (res, reassembleWith renderOpts blocksWithOutput)
+
+renderCellForMarkdown :: CellResult -> Text
+renderCellForMarkdown cr =
+    let diagText = T.concat (map renderDiagnosticText (crDiagnostics cr))
+        parts =
+            filter
+                (not . T.null)
+                [T.strip (crStdout cr), T.strip diagText, T.strip (crStderr cr)]
+     in T.intercalate "\n" parts
+
 processNotebook ::
     RenderOptions -> RunOptions -> FilePath -> Text -> IO Text
-processNotebook renderOpts opts notebookPath contents = do
-    let indexedSegments = zip [0 ..] (parseMarkdown contents)
-        (metas, indexedCodeBlocks) = parseBlocks indexedSegments
-    if null indexedCodeBlocks
-        then pure contents
-        else
-            executeCodeCells
-                renderOpts
-                opts
-                notebookPath
-                metas
-                indexedSegments
-                indexedCodeBlocks
+processNotebook renderOpts opts notebookPath contents =
+    snd <$> executeNotebook renderOpts opts notebookPath contents
 
 executeCodeCells ::
     RenderOptions ->
@@ -97,18 +233,12 @@ CPU time with a hash of the cell text.
 makeNonce :: [Line] -> IO Text
 makeNonce ls = do
     t <- getCPUTime
-    -- TODO: mchavinda - if this is slow then drop the text hashing and just use time.
     let seed = T.pack (show t) <> T.concat (map lineText ls)
     pure (T.pack (showHex (fnv1a seed) ""))
 
 fnv1a :: Text -> Word32
 fnv1a = T.foldl' (\h c -> (h `xor` fromIntegral (ord c)) * 16777619) 2166136261
 
-{- | Clean a cell's captured output before it is rendered into the document:
-strip scripths' internal identifiers (so a diagnostic reads like vanilla GHCi)
-and remove any cell-end block marker that survived 'splitByMarkers' (so it can
-never appear interleaved with the cell's stdout/error).
--}
 scrubCellOutput :: Text -> [Int] -> Text -> Text
 scrubCellOutput nonce indices =
     scrubInternalNames . stripMarkers
@@ -145,10 +275,6 @@ generatedMarkedScript nonce = concatMap renderWithMarker
                , Blank
                ]
 
-{- | A GHCi statement printing a cell-end marker. @putStrLn@ is qualified through
-the synthetic @System.IO@ alias ('scripthsIO') so the marker still prints under a
-notebook that enables @NoImplicitPrelude@ or imports a custom prelude.
--}
 markerStatement :: Text -> Text
 markerStatement marker =
     scripthsIO <> ".putStrLn " <> T.pack (show (T.unpack marker))
@@ -164,10 +290,6 @@ splitByMarkers nonce remaining (idx : rest) =
                 (idx, T.strip before)
                     : splitByMarkers nonce (T.drop (T.length marker) after) rest
 
-{- | The marker printed to GHCi output to denote the end of a cell's execution.
-Carries a per-run @nonce@ (see 'makeNonce') so a cell's own output cannot forge
-a marker and steal the boundary between cells.
--}
 mkMarker :: Text -> Int -> Text
 mkMarker nonce n =
     "---SCRIPTHS_BLOCK_" <> nonce <> "_" <> T.pack (show n) <> "_END---"
@@ -178,10 +300,6 @@ isHaskell lang = fenceLanguage lang `elem` ["haskell", "hs"]
 isPython :: Text -> Bool
 isPython lang = fenceLanguage lang `elem` ["python", "py"]
 
-{- | The base language name of a code-fence info string, lower-cased and
-trimmed. Handles both bare tags (@haskell@, @hs@) and Pandoc-style attribute
-tags: @{haskell}@, @{.haskell}@, @{.haskell:hs}@, @{.haskell:ghci}@.
--}
 fenceLanguage :: Text -> Text
 fenceLanguage lang =
     let stripped = T.strip lang

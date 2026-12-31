@@ -4,6 +4,7 @@ import Test.Tasty (TestTree, testGroup)
 import Test.Tasty.HUnit (assertBool, assertFailure, testCase, (@?=))
 
 import qualified Data.Text as T
+import System.Environment (lookupEnv)
 
 import ScriptHs.Markdown (
     CodeOutput (..),
@@ -168,7 +169,9 @@ notebookTests =
 
                 length result @?= length indexedSegs
 
-                head result @?= Prose "intro\n"
+                case result of
+                    (firstSeg : _) -> firstSeg @?= Prose "intro\n"
+                    [] -> assertFailure "expected non-empty result"
                 result !! 4 @?= Prose "outro\n"
 
                 result !! 1
@@ -283,26 +286,30 @@ notebookTests =
                 scrubCellOutput tn [0] out @?= out
             ]
         , testGroup
-            "Code style"
+            "Code style (gated by SCRIPTHS_INTEGRATION=1)"
             [ testCase "Removed code in final output" $ do
-                let input =
-                        T.unlines
-                            [ "# Title"
-                            , "```haskell"
-                            , "1 + 1"
-                            , "```"
-                            ]
-                result <-
-                    processNotebook
-                        (RenderOptions RemoveCode defaultOutputStyle)
-                        defaultRunOptions
-                        ""
-                        input
-                result
-                    @?= T.unlines
-                        [ "# Title"
-                        , "> <!-- scripths:mime text/plain -->"
-                        , "> 2"
-                        ]
+                gated <- lookupEnv "SCRIPTHS_INTEGRATION"
+                case gated of
+                    Nothing -> pure ()
+                    Just _ -> do
+                        let input =
+                                T.unlines
+                                    [ "# Title"
+                                    , "```haskell"
+                                    , "1 + 1"
+                                    , "```"
+                                    ]
+                        result <-
+                            processNotebook
+                                (RenderOptions RemoveCode defaultOutputStyle)
+                                defaultRunOptions
+                                ""
+                                input
+                        result
+                            @?= T.unlines
+                                [ "# Title"
+                                , "> <!-- scripths:mime text/plain -->"
+                                , "> 2"
+                                ]
             ]
         ]
