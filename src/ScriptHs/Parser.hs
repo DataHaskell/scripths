@@ -164,7 +164,7 @@ the stream but the numbering of the survivors is preserved). Used to emit
 parseScriptNumbered :: Text -> (ScriptFile, [(Int, Line)])
 parseScriptNumbered input =
     let numberedRaw = zip [1 ..] (T.lines input)
-        afterTag = flattenTopLevelLets (dropLeadingVersionTag numberedRaw)
+        afterTag = flattenTopLevelLets (dropLeadingShebang (dropLeadingVersionTag numberedRaw))
         parsed = [(i, parseLine t) | (i, t) <- afterTag]
         metas = [m | (_, RawCabalMeta m) <- parsed]
         compileDir = case [d | (_, RawCompile d) <- parsed] of
@@ -178,6 +178,13 @@ parseScriptNumbered input =
                 , scriptLines = map snd code
                 }
      in (sf, code)
+
+{- | Drop a leading @#!@ shebang line (on line 1) so executable scripts with
+@#!/usr/bin/env scripths@ run cleanly while preserving original line numbers.
+-}
+dropLeadingShebang :: [(Int, Text)] -> [(Int, Text)]
+dropLeadingShebang ((_, l) : rest) | "#!" `T.isPrefixOf` T.stripStart l = rest
+dropLeadingShebang ls = ls
 
 {- | Drop a leading scripths version tag (the first non-blank line, when it is
 one) so it is not emitted into the repl. Recognised via the single parser in
@@ -293,12 +300,18 @@ flattenTopLevelLets ((i, t) : rest)
     , not (" in " `T.isInfixOf` body)
     , Just col <- layoutColumn body rest
     , (block, rest') <- spanLayoutBlock col rest
-    , not (startsWithIn rest') =
+    , not (startsWithIn rest')
+    , not (any (containsInKeyword . snd) block) =
         (i, T.stripStart body)
             : [(j, dedent col l) | (j, l) <- block]
             ++ flattenTopLevelLets rest'
     | otherwise = (i, t) : flattenTopLevelLets rest
   where
+    containsInKeyword l =
+        let s = T.stripStart l
+         in case T.words s of
+                ("in" : _) -> True
+                _ -> " in " `T.isInfixOf` l || " in" `T.isSuffixOf` T.stripEnd l
     letBody l
         | l == "let" = Just ""
         | otherwise = T.stripPrefix "let " l

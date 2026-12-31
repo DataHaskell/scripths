@@ -82,12 +82,12 @@ parseMarkdown = parseMarkdown' [] . T.lines
 parseMarkdown' :: [Text] -> [Text] -> [Segment]
 parseMarkdown' acc [] = [Prose prose | not (isBlank prose)]
   where
-    prose = T.unlines acc
+    prose = T.unlines (reverse acc)
 parseMarkdown' acc (line : rest) = case fenceLang line of
-    Nothing -> parseMarkdown' (acc ++ [line]) rest
+    Nothing -> parseMarkdown' (line : acc) rest
     Just lang ->
         let
-            prose = T.unlines acc
+            prose = T.unlines (reverse acc)
             (codeLines, rest') = fmap (drop 1) (break ((== fence) . T.strip) rest)
             (output, rest'') = case dropWhile ((== "") . T.strip) rest' of
                 (x : xs)

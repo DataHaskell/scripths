@@ -56,7 +56,7 @@ maximal munch, a dash run extended by other symbol characters (@-->@, @--|@)
 is an operator, not a comment; a @--@ inside a literal is text.
 -}
 stripLineComment :: Text -> Text
-stripLineComment t = maybe t (\i -> T.take i t) (commentIndex 0 (maskLiterals t))
+stripLineComment t = maybe t (`T.take` t) (commentIndex 0 (maskLiterals t))
   where
     commentIndex i s = case T.uncons s of
         Nothing -> Nothing

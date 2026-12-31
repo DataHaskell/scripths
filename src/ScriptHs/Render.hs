@@ -43,6 +43,7 @@ module ScriptHs.Render (
     bindStatementBody,
 ) where
 
+import Control.Applicative ((<|>))
 import Data.Bifunctor (first, second)
 import Data.Char (isAsciiLower, isAsciiUpper, isDigit)
 import Data.List (intercalate)
@@ -112,7 +113,11 @@ toPieces [] = []
 toPieces (Blank : rest) = PBlank : toPieces rest
 toPieces (GhciCommand t : rest) = PGhciCommand t : toPieces rest
 toPieces (Pragma t : rest) = PPragma t : toPieces rest
-toPieces (Import t : rest) = PImport t : toPieces rest
+toPieces (Import t : rest) =
+    let (cont, rest') = takeContinuations rest
+     in case cont of
+            [] -> PImport t : toPieces rest'
+            _ -> PImport (T.intercalate "\n" (t : map lineText cont)) : toPieces rest'
 toPieces (HaskellLine t : rest)
     | isCommentText t =
         let (more, rest') = spanComments rest
@@ -205,14 +210,34 @@ isDeclaration :: Text -> [Text] -> Bool
 isDeclaration leadText contTexts =
     startsWithDeclKeyword leadText
         || isTypeSig leadText
+        || isMultiLineTypeSig leadText contTexts
         || isValueBinding leadText
         || isClauseHead leadText && any contHasBinding contTexts
+
+isMultiLineTypeSig :: Text -> [Text] -> Bool
+isMultiLineTypeSig leadText contTexts =
+    case (afterSigVars leadText, dropWhile (T.null . T.strip) contTexts) of
+        (Just rest, firstCont : _)
+            | T.null (T.strip rest) && "::" `T.isPrefixOf` T.stripStart firstCont -> True
+        _ -> False
 
 startsWithDeclKeyword :: Text -> Bool
 startsWithDeclKeyword t =
     any
         (`T.isPrefixOf` T.stripStart t)
-        ["data ", "newtype ", "type ", "class ", "instance ", "default "]
+        [ "data "
+        , "newtype "
+        , "type "
+        , "class "
+        , "instance "
+        , "default "
+        , "infix "
+        , "infixl "
+        , "infixr "
+        , "foreign "
+        , "pattern "
+        , "deriving "
+        ]
 
 {- | A type signature: one or more comma-separated variables (identifiers or
 parenthesised operators) followed by @::@, e.g. @f :: Int@, @a, b :: Int@ or
@@ -233,7 +258,7 @@ afterSigVars t = afterSigVar t >>= more
 
 -- | A single signature variable: a lowercase identifier or @(op)@.
 afterSigVar :: Text -> Maybe Text
-afterSigVar t = maybe (afterParenOp t) Just (afterLeadIdent t)
+afterSigVar t = afterLeadIdent t <|> afterParenOp t
 
 afterParenOp :: Text -> Maybe Text
 afterParenOp t = do
@@ -377,6 +402,7 @@ numberedPieces nls = go nls (toPieces (map snd nls))
         ((i, _) : _) -> (i, p) : go (drop (pieceLen p) rest) ps
         [] -> []
     pieceLen (PUnit _ ls) = length ls
+    pieceLen (PImport t) = max 1 (length (T.lines t))
     pieceLen _ = 1
 
 {- | The one merge implementation, carrying each piece's first source line; a
@@ -398,10 +424,37 @@ numberedBlocks =
 renderBlock :: Block -> [Text]
 renderBlock (SingleLine Blank) = [""]
 renderBlock (SingleLine (GhciCommand t)) = [t]
-renderBlock (SingleLine (Pragma t)) = [t]
-renderBlock (SingleLine (Import t)) = [t]
+renderBlock (SingleLine (Pragma t)) = renderPragmaForGhci t
+renderBlock (SingleLine (Import t)) =
+    case T.lines t of
+        [_] -> [t]
+        ls -> wrapMulti ls
 renderBlock (SingleLine (HaskellLine t)) = wrapMulti [t]
 renderBlock (MultiLine ls) = wrapMulti (map lineText ls)
+
+{- | Translate file-header pragmas for the GHCi prompt:
+  * @{\-# LANGUAGE Ext1, Ext2 #-\}@ -> @:set -XExt1 -XExt2@
+  * @{\-# OPTIONS_GHC ... #-\}@ -> omitted (file-header pragmas are syntax errors at the GHCi prompt)
+  * other pragmas pass through unchanged.
+-}
+renderPragmaForGhci :: Text -> [Text]
+renderPragmaForGhci t =
+    case T.stripPrefix "{-#" (T.strip t) >>= T.stripSuffix "#-}" . T.strip of
+        Nothing -> [t]
+        Just inner ->
+            let s = T.strip inner
+             in case T.stripPrefix "LANGUAGE" s of
+                    Just rest
+                        | not (T.null rest) && T.head rest `elem` (" \t" :: String) ->
+                            let exts =
+                                    [ ext
+                                    | part <- T.splitOn "," rest
+                                    , ext <- T.words part
+                                    , not (T.null ext)
+                                    ]
+                             in [":set " <> T.unwords (map ("-X" <>) exts) | not (null exts)]
+                    _ ->
+                        [t | not ("OPTIONS_GHC" `T.isPrefixOf` s)]
 
 wrapMulti :: [Text] -> [Text]
 wrapMulti ls = [":{"] ++ ls ++ [":}"]
@@ -413,8 +466,11 @@ blanks) carry no pragma — it could not attach to them at the prompt.
 renderBlockTagged :: Text -> (Int, Block) -> [Text]
 renderBlockTagged _ (_, SingleLine Blank) = [""]
 renderBlockTagged _ (_, SingleLine (GhciCommand t)) = [t]
-renderBlockTagged _ (_, SingleLine (Pragma t)) = [t]
-renderBlockTagged _ (_, SingleLine (Import t)) = [t]
+renderBlockTagged _ (_, SingleLine (Pragma t)) = renderPragmaForGhci t
+renderBlockTagged _ (_, SingleLine (Import t)) =
+    case T.lines t of
+        [_] -> [t]
+        ls -> wrapMulti ls
 renderBlockTagged tag (i, SingleLine (HaskellLine t)) = wrapTagged tag i [t]
 renderBlockTagged tag (i, MultiLine ls) = wrapTagged tag i (map lineText ls)
 

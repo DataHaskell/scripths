@@ -3,6 +3,7 @@ module Test.Render (renderTests) where
 import Test.Tasty (TestTree, testGroup)
 import Test.Tasty.HUnit (Assertion, assertBool, testCase, (@?=))
 
+import Data.Maybe (isJust)
 import Data.Text (Text)
 import qualified Data.Text as T
 import ScriptHs.Parser (CabalMeta (..), Line (..))
@@ -101,7 +102,7 @@ renderTests =
                     ( \t ->
                         assertBool
                             (T.unpack t)
-                            ((kindOf t == Just KIOBind) == (bindStatementBody t /= Nothing))
+                            ((kindOf t == Just KIOBind) == isJust (bindStatementBody t))
                     )
                     [ "x <- getLine"
                     , "Just y <- pure (Just 1)"
