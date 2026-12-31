@@ -1,5 +1,6 @@
 module Test.Run (runTests) where
 
+import Control.Exception (finally)
 import Data.Char (isAsciiLower, isDigit)
 import Data.List (isInfixOf, isPrefixOf, sort)
 import qualified Data.Text as T
@@ -21,6 +22,7 @@ import ScriptHs.Run (
     PkgDbInfo (..),
     PkgDbState (..),
     WorkspacePkgFlag (..),
+    applyUtf8ByteCap,
     cabalArgs,
     cabalExecGhciArgs,
     deriveProjectName,
@@ -234,20 +236,20 @@ runTests =
                             , "  nested/*/*.cabal"
                             ]
                         )
-                    resDir <- resolvePackageTarget root
-                    resFile <- resolvePackageTarget (root </> "cabal.project")
-                    expected <-
-                        sort
-                            <$> mapM
-                                canonicalizePath
-                                [root, root </> "pkg-a", root </> "pkg-b", root </> "nested" </> "pkg-c"]
-                    removeDirectoryRecursive root
-                    case resDir of
-                        Right ds -> sort ds @?= expected
-                        Left err -> assertFailure ("expected Right for dir, got Left: " ++ err)
-                    case resFile of
-                        Right ds -> sort ds @?= expected
-                        Left err -> assertFailure ("expected Right for cabal.project file, got Left: " ++ err)
+                    flip finally (removeDirectoryRecursive root) $ do
+                        resDir <- resolvePackageTarget root
+                        resFile <- resolvePackageTarget (root </> "cabal.project")
+                        expected <-
+                            sort
+                                <$> mapM
+                                    canonicalizePath
+                                    [root, root </> "pkg-a", root </> "pkg-b", root </> "nested" </> "pkg-c"]
+                        case resDir of
+                            Right ds -> sort ds @?= expected
+                            Left err -> assertFailure ("expected Right for dir, got Left: " ++ err)
+                        case resFile of
+                            Right ds -> sort ds @?= expected
+                            Left err -> assertFailure ("expected Right for cabal.project file, got Left: " ++ err)
             ]
         , testGroup
             "workspace ABI staleness"
@@ -334,6 +336,24 @@ runTests =
                         "has -package-id"
                         ("-package-id" `elem` args && "dataframe-3.12.0.0-inplace" `elem` args)
                     assertBool "has -package split" ("-package" `elem` args && "split" `elem` args)
+            ]
+        , testGroup
+            "applyUtf8ByteCap"
+            [ testCase "caps multi-byte UTF-8 text without splitting code points" $ do
+                -- 'a' (1B), 'é' (2B), '€' (3B), '🚀' (4B) => total 10 bytes
+                let s = "aé€🚀"
+                applyUtf8ByteCap (Just 1) s @?= ("a", True)
+                applyUtf8ByteCap (Just 2) s @?= ("a", True)
+                applyUtf8ByteCap (Just 3) s @?= ("aé", True)
+                applyUtf8ByteCap (Just 5) s @?= ("aé", True)
+                applyUtf8ByteCap (Just 6) s @?= ("aé€", True)
+                applyUtf8ByteCap (Just 9) s @?= ("aé€", True)
+                applyUtf8ByteCap (Just 10) s @?= (s, False)
+            , testCase "scales linearly on large UTF-8 input" $ do
+                let big = T.replicate 50000 "é" -- 100,000 UTF-8 bytes
+                    (capped, trunc) = applyUtf8ByteCap (Just 80000) big
+                trunc @?= True
+                T.length capped @?= 40000
             ]
         ]
   where

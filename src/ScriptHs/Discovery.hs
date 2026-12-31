@@ -44,6 +44,7 @@ import Data.Ord (Down (..), comparing)
 import Data.Text (Text)
 import qualified Data.Text as T
 import qualified Data.Text.IO as TIO
+import Data.Word (Word64)
 import GHC.Clock (getMonotonicTimeNSec)
 import System.Directory (doesFileExist, removeFile)
 import System.Exit (ExitCode (..))
@@ -53,6 +54,7 @@ import System.Process (CreateProcess (cwd), proc)
 import ScriptHs.Compiled (isValidModuleName)
 import ScriptHs.Diagnostic (
     Diagnostic (..),
+    DiagnosticKind (..),
     PackageEntry (..),
     encodeDiagnosticJson,
     isErrorDiagnostic,
@@ -420,13 +422,13 @@ runGhciSingleQuery ::
     Text ->
     [Text] ->
     Text ->
-    a ->
+    Word64 ->
     Text ->
     Maybe Text ->
     IO DiscoveryResult
-runGhciSingleQuery env opts kind query importLines cmd _ bareSym mMod = do
-    t0 <- getMonotonicTimeNSec
-    let nonce = T.pack (show (t0 `mod` 1000000007))
+runGhciSingleQuery env opts kind query importLines cmd t0 bareSym mMod = do
+    nowNs <- getMonotonicTimeNSec
+    let nonce = T.pack (show (nowNs `mod` 1000000007))
         startMark = "---SCRIPTHS_DISC_START_" <> nonce <> "---"
         endMark = "---SCRIPTHS_DISC_END_" <> nonce <> "---"
         ghciScript =
@@ -524,10 +526,14 @@ runGhciSingleQuery env opts kind query importLines cmd _ bareSym mMod = do
                     let bodyOut = extractBetween startMark endMark rawOut
                         bodyErr = scrubInternalNames (extractBetween startMark endMark rawErr)
                         (diags, userErr) = parseStderrDiagnostics bodyErr
-                        hasErr = any isErrorDiagnostic diags || "Not in scope:" `T.isInfixOf` userErr
+                        errDiags = filter isErrorDiagnostic diags
+                        hasErr = not (null errDiags) || "Not in scope:" `T.isInfixOf` userErr
+                        isNotFoundErr =
+                            "Not in scope:" `T.isInfixOf` userErr
+                                || (not (null errDiags) && all (\d -> diagKind d == NameError) errDiags)
                     if hasErr
                         then
-                            if kind == DiscoverInfo
+                            if kind == DiscoverInfo && isNotFoundErr
                                 then
                                     pure
                                         DiscoveryResult
@@ -1025,7 +1031,7 @@ data BrowseRegex = BrowseRegex Int [(Int, NfaState)]
 
 compileBrowseRegex :: Text -> Either Text BrowseRegex
 compileBrowseRegex raw = do
-    let pat = T.unpack (T.toLower (T.strip raw))
+    let pat = T.unpack (T.strip raw)
     (ast, rest) <- parseAlt pat
     case rest of
         [] -> Right (buildNfa ast)
@@ -1077,12 +1083,15 @@ compileBrowseRegex raw = do
     parseAtom (c : rest)
         | c `elem` ("*+?" :: String) =
             Left ("nothing to repeat before '" <> T.singleton c <> "'")
-        | otherwise = Right (RePred (== c), rest)
+        | otherwise = Right (RePred (== toLower c), rest)
 
     escapePred 'd' = isDigit
+    escapePred 'D' = not . isDigit
     escapePred 'w' = \c -> isAlphaNum c || c == '_'
+    escapePred 'W' = \c -> not (isAlphaNum c || c == '_')
     escapePred 's' = \c -> c == ' ' || c == '\t' || c == '\n' || c == '\r'
-    escapePred c = (== c)
+    escapePred 'S' = \c -> not (c == ' ' || c == '\t' || c == '\n' || c == '\r')
+    escapePred c = (== toLower c)
 
     parseCharClass s =
         let (neg, s1) = case s of
@@ -1097,11 +1106,11 @@ compileBrowseRegex raw = do
             go _ _ ['\\'] = Left "unclosed '['"
             go _ preds (c1 : '-' : c2 : rest)
                 | c2 /= ']' =
-                    let lo = min c1 c2
-                        hi = max c1 c2
+                    let lo = min (toLower c1) (toLower c2)
+                        hi = max (toLower c1) (toLower c2)
                      in go False ((\c -> c >= lo && c <= hi) : preds) rest
             go _ preds (c : rest) =
-                go False ((== c) : preds) rest
+                go False ((== toLower c) : preds) rest
          in go True [] s1
 
     buildNfa ast =

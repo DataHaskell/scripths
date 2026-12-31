@@ -131,7 +131,6 @@ discoveryTests =
                         ]
                 map smName (rankMatches "packAll" syms)
                     @?= ["packAll", "packAllStrict", "repackAll"]
-                rankMatches "batch" syms @?= rankMatches "batch" syms
             , testCase "matches type queries with arrows" $ do
                 let mk nm ty =
                         SymbolMatch
@@ -206,6 +205,15 @@ discoveryTests =
                     @?= Right ["(|||)"]
                 fmap (map smName) (filterBrowseMatches ["^\\(\\|\\|\\|\\)$"] syms)
                     @?= Right ["(|||)"]
+                -- Uppercase escapes (\D, \W, \S) remain negated despite case-insensitive matching
+                fmap
+                    (map smName)
+                    (filterBrowseMatches ["^\\D+$"] (mk "col2" "Int" Nothing : syms))
+                    @?= Right (map smName syms)
+                fmap (map smName) (filterBrowseMatches ["\\W"] syms)
+                    @?= Right ["(|||)"]
+                fmap (map smName) (filterBrowseMatches ["^\\S+$"] syms)
+                    @?= Right (map smName syms)
                 assertBool
                     "rejects unclosed group"
                     (isLeft (filterBrowseMatches ["(fold"] syms))

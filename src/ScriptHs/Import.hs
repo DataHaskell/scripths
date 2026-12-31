@@ -74,6 +74,7 @@ import ScriptHs.Compiled (
     isValidModuleName,
     renderCompiledModule,
  )
+import ScriptHs.Lex (maskLiterals, stripLineComment)
 import ScriptHs.Markdown (Segment (..), parseMarkdown)
 import ScriptHs.Parser (
     CabalMeta (..),
@@ -735,11 +736,15 @@ preserve line numbers.
 -}
 stripModuleHeader :: [(Int, Line)] -> [(Int, Line)]
 stripModuleHeader [] = []
-stripModuleHeader ((i, HaskellLine t) : rest)
+stripModuleHeader (x@(_, Blank) : rest) = x : stripModuleHeader rest
+stripModuleHeader (x@(_, Pragma _) : rest) = x : stripModuleHeader rest
+stripModuleHeader (x@(_, HaskellLine t) : rest)
+    | "--" `T.isPrefixOf` T.stripStart t = x : stripModuleHeader rest
     | isModuleStart t =
         if hasWhereWord t
-            then (i, Blank) : rest
-            else (i, Blank) : dropUntilWhere rest
+            then (fst x, Blank) : rest
+            else (fst x, Blank) : dropUntilWhere rest
+    | otherwise = x : rest
   where
     isModuleStart l = "module " `T.isPrefixOf` T.stripStart l
     hasWhereWord l =
@@ -753,7 +758,7 @@ stripModuleHeader ((i, HaskellLine t) : rest)
          in if hasWhereWord txt
                 then (j, Blank) : xs
                 else (j, Blank) : dropUntilWhere xs
-stripModuleHeader (x : rest) = x : stripModuleHeader rest
+stripModuleHeader xs = xs
 
 absolutizeMetaPackages ::
     Bool -> Either FilePath Text -> CabalMeta -> IO CabalMeta
@@ -794,7 +799,8 @@ checkPolicy policy origin meta chunks = do
     hasTHPiece (_, PPragma t) = isTHFlag t
     hasTHPiece (_, PGhciCommand t) = isTHFlag t
     hasTHPiece (_, PUnit KTHSplice _) = True
-    hasTHPiece (_, PUnit _ ls) = any (T.isInfixOf "$(" . lineText) ls
+    hasTHPiece (_, PUnit _ ls) =
+        any (T.isInfixOf "$(" . stripLineComment . maskLiterals . lineText) ls
     hasTHPiece _ = False
 
     chunkHasFFI c = any hasFFIPiece (numberedPieces (ccLines c))
@@ -807,11 +813,26 @@ checkPolicy policy origin meta chunks = do
          in "foreign import" `T.isPrefixOf` s || "foreign export" `T.isPrefixOf` s
 
     chunkForbiddenImports forbidden c =
-        [ f
+        [ modName
         | (_, PImport imp) <- numberedPieces (ccLines c)
-        , f <- forbidden
-        , f `T.isInfixOf` imp
+        , Just modName <- [extractImportedModuleName imp]
+        , modName `elem` forbidden
         ]
+
+    extractImportedModuleName imp =
+        let cleaned = T.intercalate " " (map stripLineComment (T.lines imp))
+         in case T.words cleaned of
+                ("import" : rest) -> findModName rest
+                _ -> Nothing
+      where
+        findModName ("qualified" : xs) = findModName xs
+        findModName ("safe" : xs) = findModName xs
+        findModName (t : xs)
+            | "\"" `T.isPrefixOf` t = findModName xs
+            | otherwise =
+                let modTok = T.takeWhile (\ch -> ch /= '(' && ch /= ',') t
+                 in if isValidModuleName modTok then Just modTok else Nothing
+        findModName [] = Nothing
 
 --------------------------------------------------------------------------------
 -- Pure-Haskell SHA-256 (FIPS 180-4) over UTF-8 bytes

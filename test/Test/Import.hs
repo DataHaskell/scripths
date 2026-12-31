@@ -2,6 +2,7 @@
 
 module Test.Import (importTests) where
 
+import Control.Exception (finally)
 import Data.IORef (modifyIORef', newIORef, readIORef)
 import qualified Data.Text as T
 import qualified Data.Text.IO as TIO
@@ -272,6 +273,28 @@ resolveTests =
                 case res of
                     Left (ImportPolicyViolation _ _) -> pure ()
                     other -> assertFailure ("expected ImportPolicyViolation, got: " ++ show other)
+        , testCase "policy matches exact module names and ignores $( in literals/comments" $
+            withTempDir "scripths-import-policy-exact" $ \tmp -> do
+                TIO.writeFile
+                    (tmp </> "ok.hs")
+                    ( T.unlines
+                        [ "import qualified Data.Text.Lazy as TL"
+                        , "-- $(not a splice)"
+                        , "msg :: String"
+                        , "msg = \"$(also not a splice)\""
+                        ]
+                    )
+                let strictPolicy =
+                        defaultImportPolicy
+                            { ipAllowTH = False
+                            , ipForbiddenImports = ["Data.Text"]
+                            }
+                    spec = ImportSpec (ImportLocal "./ok.hs" Nothing) "Ok" Nothing
+                res <-
+                    resolveImportsWithCache (tmp </> "cache") strictPolicy failingFetcher tmp [spec]
+                case res of
+                    Right [rm] -> rmName rm @?= "Ok"
+                    other -> assertFailure ("expected Right [Ok], got: " ++ show other)
         , testCase "strips local packages: from remote imports" $
             withTempDir "scripths-import-strip" $ \tmp -> do
                 let body = "-- cabal: packages: ../../secret\n-- cabal: build-depends: text\nx = 1\n"
@@ -338,6 +361,4 @@ withTempDir name action = do
     sysTmp <- getTemporaryDirectory
     let dir = sysTmp </> name
     createDirectoryIfMissing True dir
-    res <- action dir
-    removeDirectoryRecursive dir
-    pure res
+    action dir `finally` removeDirectoryRecursive dir

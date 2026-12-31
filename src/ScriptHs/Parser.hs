@@ -164,7 +164,7 @@ the stream but the numbering of the survivors is preserved). Used to emit
 parseScriptNumbered :: Text -> (ScriptFile, [(Int, Line)])
 parseScriptNumbered input =
     let numberedRaw = zip [1 ..] (T.lines input)
-        afterTag = flattenTopLevelLets (dropLeadingShebang (dropLeadingVersionTag numberedRaw))
+        afterTag = flattenTopLevelLets (dropLeadingVersionTag (dropLeadingShebang numberedRaw))
         parsed = [(i, parseLine t) | (i, t) <- afterTag]
         metas = [m | (_, RawCabalMeta m) <- parsed]
         compileDir = case [d | (_, RawCompile d) <- parsed] of

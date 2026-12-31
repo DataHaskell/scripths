@@ -1,3 +1,4 @@
+{-# LANGUAGE BangPatterns #-}
 {-# LANGUAGE NamedFieldPuns #-}
 {-# LANGUAGE ScopedTypeVariables #-}
 
@@ -388,7 +389,13 @@ executeCellsDirectGhci t0 opts scriptPath meta cells = do
     vlog opts "mode: direct ghci fast path (no external/local Cabal packages)"
     vlog opts ("running: ghci " <> T.unwords (map T.pack args))
     mStream <-
-        makeLiveStdoutStreamer (roStreamStdout opts) False startMark endMark cellIds
+        makeLiveStdoutStreamer
+            (roStreamStdout opts)
+            False
+            (roMaxOutputBytes opts)
+            startMark
+            endMark
+            cellIds
     outcome <-
         runProcessBoundedWithStream cp (roTimeoutMs opts) rawCap mStream
             `finally` ignoreIO (removeFile ghciPath)
@@ -481,6 +488,7 @@ executeCellsViaCabal t0 opts scriptPath meta0 importSpecs allLines cells = do
                 makeLiveStdoutStreamer
                     (roStreamStdout opts)
                     (isErrTty && roStreamStdout opts)
+                    (roMaxOutputBytes opts)
                     startMark
                     endMark
                     cellIds
@@ -626,7 +634,7 @@ assembleRunResult env mMaxBytes startMark endMark cellIds dur outcome =
                                     || "Error: [Cabal-" `T.isInfixOf` combined
                                     || "Errors encountered when parsing cabal file" `T.isInfixOf` combined
                                     || "unknown package" `T.isInfixOf` T.toLower combined
-                                    || "offline" `T.isInfixOf` T.toLower combined
+                                    || "--offline" `T.isInfixOf` combined
                             (st, code, errMsg)
                                 | isCabalInfra || not hasCompileErr =
                                     if exitCode == ExitSuccess
@@ -757,21 +765,25 @@ splitCells mMaxBytes startMark endMark cellIds rawOut outTrunc rawErr errTrunc i
 -- | Truncate @Text@ to at most @cap@ UTF-8 bytes without splitting a code point.
 applyUtf8ByteCap :: Maybe Int -> T.Text -> (T.Text, Bool)
 applyUtf8ByteCap Nothing t = (t, False)
-applyUtf8ByteCap (Just cap) t = go 0 0
+applyUtf8ByteCap (Just cap) t = go 0 0 t
   where
-    len = T.length t
-    go idx bytes
-        | idx >= len = (t, False)
-        | otherwise =
-            let cBytes = utf8CharBytes (T.index t idx)
+    go !chars !bytes rest = case T.uncons rest of
+        Nothing -> (t, False)
+        Just (c, rest') ->
+            let !cBytes = utf8CharBytes c
              in if bytes + cBytes > cap
-                    then (T.take idx t, True)
-                    else go (idx + 1) (bytes + cBytes)
-    utf8CharBytes c
-        | ord c <= 0x7F = 1
-        | ord c <= 0x7FF = 2
-        | ord c <= 0xFFFF = 3
-        | otherwise = 4
+                    then (T.take chars t, True)
+                    else go (chars + 1) (bytes + cBytes) rest'
+
+utf8CharBytes :: Char -> Int
+utf8CharBytes c
+    | ord c <= 0x7F = 1
+    | ord c <= 0x7FF = 2
+    | ord c <= 0xFFFF = 3
+    | otherwise = 4
+
+utf8ByteLen :: T.Text -> Int
+utf8ByteLen = T.foldl' (\acc c -> acc + utf8CharBytes c) 0
 
 stripPartialMarker :: T.Text -> T.Text
 stripPartialMarker t =
@@ -1872,15 +1884,30 @@ frozen.
 makeLiveStdoutStreamer ::
     Bool ->
     Bool ->
+    Maybe Int ->
     T.Text ->
     (T.Text -> T.Text) ->
     [T.Text] ->
     IO (Maybe (T.Text -> IO ()))
-makeLiveStdoutStreamer False _ _ _ _ = pure Nothing
-makeLiveStdoutStreamer True showProgress startMark endMark cellIds = do
+makeLiveStdoutStreamer False _ _ _ _ _ = pure Nothing
+makeLiveStdoutStreamer True showProgress mMaxBytes startMark endMark cellIds = do
     bufRef <- newIORef ("" :: T.Text)
     startedRef <- newIORef False
+    cellBytesRef <- newIORef (0 :: Int)
     let endMarks = map endMark cellIds
+        emitUserOut rawTxt = do
+            let cleaned = scrubInternalNames rawTxt
+            case mMaxBytes of
+                Nothing -> TIO.putStr cleaned >> hFlush stdout
+                Just cap -> do
+                    used <- readIORef cellBytesRef
+                    let remCap = max 0 (cap - used)
+                    when (remCap > 0) $ do
+                        let (chunkToEmit, _) = applyUtf8ByteCap (Just remCap) cleaned
+                        unless (T.null chunkToEmit) $ do
+                            TIO.putStr chunkToEmit
+                            hFlush stdout
+                            writeIORef cellBytesRef (used + utf8ByteLen chunkToEmit)
         isCabalProgressLine ln =
             let s = T.stripStart ln
              in any
@@ -1903,12 +1930,9 @@ makeLiveStdoutStreamer True showProgress startMark endMark cellIds = do
                     (_, _) -> writeIORef startedRef True
                 else case firstMatchingMarker endMarks ln of
                     Just (pre, _) -> do
-                        unless (T.null pre) $ do
-                            TIO.putStr (scrubInternalNames pre)
-                            hFlush stdout
-                    Nothing -> do
-                        TIO.putStrLn (scrubInternalNames ln)
-                        hFlush stdout
+                        unless (T.null pre) (emitUserOut pre)
+                        writeIORef cellBytesRef 0
+                    Nothing -> emitUserOut (ln <> "\n")
         onChunk chunk
             | T.null chunk = do
                 remBuf <- readIORef bufRef
@@ -1917,11 +1941,11 @@ makeLiveStdoutStreamer True showProgress startMark endMark cellIds = do
                     started <- readIORef startedRef
                     when started $
                         case firstMatchingMarker endMarks remBuf of
-                            Just (pre, _) ->
-                                unless (T.null pre) (TIO.putStr (scrubInternalNames pre) >> hFlush stdout)
+                            Just (pre, _) -> do
+                                unless (T.null pre) (emitUserOut pre)
+                                writeIORef cellBytesRef 0
                             Nothing ->
-                                unless (startMark `T.isInfixOf` remBuf) $
-                                    TIO.putStr (scrubInternalNames remBuf) >> hFlush stdout
+                                unless (startMark `T.isInfixOf` remBuf) (emitUserOut remBuf)
             | otherwise = do
                 prev <- readIORef bufRef
                 let combined = prev <> chunk
@@ -1996,7 +2020,7 @@ runProcessBoundedWithStream cp mTimeoutMs mMaxBytes mOnStdout = do
             (errTxt, errTrunc) <- fromMaybe ("", True) <$> timeout 500000 (takeMVar errVar)
             pure (ProcessTimedOut outTxt outTrunc errTxt errTrunc)
 
-{- | Read a handle to EOF, keeping at most @mMaxBytes@ characters (continuing
+{- | Read a handle to EOF, keeping at most @mMaxBytes@ UTF-8 bytes (continuing
 to drain any excess so the child process never deadlocks on a full pipe).
 -}
 readHandleBounded :: Maybe Int -> Handle -> IO (T.Text, Bool)
@@ -2007,7 +2031,7 @@ readHandleBoundedWith ::
 readHandleBoundedWith mCap mOnChunk h = go [] 0 False
   where
     emit c = maybe (pure ()) (\f -> f c) mOnChunk
-    go acc len truncated = do
+    go acc !byteLen truncated = do
         eof <- hIsEOF h `catch` (\(_ :: IOException) -> pure True)
         if eof
             then emit "" >> pure (T.concat (reverse acc), truncated)
@@ -2018,14 +2042,16 @@ readHandleBoundedWith mCap mOnChunk h = go [] 0 False
                     else do
                         emit chunk
                         case mCap of
-                            Nothing -> go (chunk : acc) (len + T.length chunk) False
+                            Nothing -> go (chunk : acc) (byteLen + utf8ByteLen chunk) False
                             Just cap
-                                | truncated -> go acc len True
-                                | len + T.length chunk <= cap ->
-                                    go (chunk : acc) (len + T.length chunk) False
+                                | truncated -> go acc byteLen True
                                 | otherwise ->
-                                    let keep = T.take (max 0 (cap - len)) chunk
-                                     in go (keep : acc) cap True
+                                    let !cBytes = utf8ByteLen chunk
+                                     in if byteLen + cBytes <= cap
+                                            then go (chunk : acc) (byteLen + cBytes) False
+                                            else
+                                                let (keep, _) = applyUtf8ByteCap (Just (max 0 (cap - byteLen))) chunk
+                                                 in go (keep : acc) cap True
 
 captureGhc :: FilePath -> FilePath -> FilePath -> IO T.Text
 captureGhc userCwd projectDir ghciPath = do

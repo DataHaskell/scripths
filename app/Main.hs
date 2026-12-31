@@ -23,7 +23,9 @@ import ScriptHs.Diagnostic (
     encodeRunResultJson,
  )
 import ScriptHs.Discovery (
+    DiscoveryKind (..),
     DiscoveryResult (..),
+    DiscoveryStatus (..),
     browseModuleFiltered,
     encodeDiscoveryJson,
     infoSymbol,
@@ -78,36 +80,42 @@ runCommand :: Args -> IO ()
 runCommand a = case argCommand a of
     CmdSearch mQuery -> case mQuery of
         Nothing ->
-            dieInvalid (argJson a) "search requires a query (try 'scripths search --help')"
+            dieInvalidFor
+                (argJson a)
+                (Just (DiscoverSearch, ""))
+                "search requires a query (try 'scripths search --help')"
         Just q -> do
-            opts <- buildRunOptions a
+            opts <- buildRunOptions (Just (DiscoverSearch, T.pack q)) a
             res <- searchApi opts (argLimit a) (T.pack q)
             emitDiscovery (argJson a) res
     CmdBrowse mMod -> case mMod of
         Nothing ->
-            dieInvalid
+            dieInvalidFor
                 (argJson a)
+                (Just (DiscoverBrowse, ""))
                 "browse requires a module name (try 'scripths browse --help')"
         Just m -> do
-            opts <- buildRunOptions a
+            opts <- buildRunOptions (Just (DiscoverBrowse, T.pack m)) a
             res <- browseModuleFiltered opts (map T.pack (argMatch a)) (T.pack m)
             emitDiscovery (argJson a) res
     CmdInfo mSym -> case mSym of
         Nothing ->
-            dieInvalid
+            dieInvalidFor
                 (argJson a)
+                (Just (DiscoverInfo, ""))
                 "info requires a symbol name (try 'scripths info --help')"
         Just sym -> do
-            opts <- buildRunOptions a
+            opts <- buildRunOptions (Just (DiscoverInfo, T.pack sym)) a
             res <- infoSymbol opts (T.pack sym)
             emitDiscovery (argJson a) res
     CmdType mExpr -> case mExpr of
         Nothing ->
-            dieInvalid
+            dieInvalidFor
                 (argJson a)
+                (Just (DiscoverType, ""))
                 "type requires an expression (try 'scripths type --help')"
         Just expr -> do
-            opts <- buildRunOptions a
+            opts <- buildRunOptions (Just (DiscoverType, T.pack expr)) a
             res <- typeExpr opts (T.pack expr)
             emitDiscovery (argJson a) res
     CmdHelp mTopic -> helpForTopic mTopic
@@ -115,7 +123,7 @@ runCommand a = case argCommand a of
 
 runExecution :: Args -> IO ()
 runExecution a = do
-    opts <- buildRunOptions a
+    opts <- buildRunOptions Nothing a
     let mode = argRenderMode a
     case argEval a of
         exprs@(_ : _) -> do
@@ -164,9 +172,10 @@ runScriptWithMode asJson opts path sf numbered
         exitForCode (rrExitCode res)
     | otherwise = runScript opts path sf numbered
 
-buildRunOptions :: Args -> IO RunOptions
-buildRunOptions a = do
-    pkgs <- nub . concat <$> mapM (resolvePackageDir (argJson a)) (argPackages a)
+buildRunOptions :: Maybe (DiscoveryKind, T.Text) -> Args -> IO RunOptions
+buildRunOptions mDisc a = do
+    pkgs <-
+        nub . concat <$> mapM (resolvePackageDir (argJson a) mDisc) (argPackages a)
     let importPolicy =
             defaultImportPolicy
                 { ipAllowRemote = not (argNoRemoteImports a)
@@ -278,11 +287,12 @@ dispatchNotebook asJson mode opts path rawContents outputPath
 {- | Resolve a @--package@\/@--project@ dir or @cabal.project@ file to one or
 more absolute package root directories.
 -}
-resolvePackageDir :: Bool -> FilePath -> IO [FilePath]
-resolvePackageDir asJson dir = do
+resolvePackageDir ::
+    Bool -> Maybe (DiscoveryKind, T.Text) -> FilePath -> IO [FilePath]
+resolvePackageDir asJson mDisc dir = do
     res <- resolvePackageTarget dir
     case res of
-        Left err -> dieInvalid asJson err
+        Left err -> dieInvalidFor asJson mDisc err
         Right dirs -> pure dirs
 
 exitForCode :: Int -> IO ()
@@ -290,8 +300,27 @@ exitForCode 0 = pure ()
 exitForCode c = exitWith (ExitFailure c)
 
 dieInvalid :: Bool -> String -> IO a
-dieInvalid True msg = dieInvalidJson msg
-dieInvalid False msg = hPutStrLn stderr ("scripths: " ++ msg) >> exitWith (ExitFailure 2)
+dieInvalid asJson = dieInvalidFor asJson Nothing
+
+dieInvalidFor :: Bool -> Maybe (DiscoveryKind, T.Text) -> String -> IO a
+dieInvalidFor True (Just (kind, query)) msg = do
+    let res =
+            DiscoveryResult
+                { drKind = kind
+                , drQuery = query
+                , drStatus = DiscoveryFailed
+                , drExitCode = 2
+                , drPackages = []
+                , drMatches = []
+                , drRawText = Nothing
+                , drDiagnostics = []
+                , drMessage = Just (T.pack msg)
+                , drDurationMs = 0
+                }
+    TIO.putStrLn (encodeDiscoveryJson res)
+    exitWith (ExitFailure 2)
+dieInvalidFor True Nothing msg = dieInvalidJson msg
+dieInvalidFor False _ msg = hPutStrLn stderr ("scripths: " ++ msg) >> exitWith (ExitFailure 2)
 
 dieInvalidJson :: String -> IO a
 dieInvalidJson msg = do
