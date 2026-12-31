@@ -8,12 +8,10 @@ import System.Environment (lookupEnv)
 
 import ScriptHs.Markdown (
     CodeOutput (..),
-    CodeStyle (..),
     MimeType (..),
-    RenderOptions (..),
+    RenderMode (..),
     Segment (..),
-    defaultOutputStyle,
-    defaultRenderOptions,
+    defaultRenderMode,
  )
 import ScriptHs.Notebook (
     addOutputToSegments,
@@ -250,7 +248,7 @@ notebookTests =
             [ testCase "no code blocks => returns input unchanged" $ do
                 let input = T.unlines ["# Title", "", "Just prose.", ""]
                 out <-
-                    processNotebook defaultRenderOptions defaultRunOptions "" input
+                    processNotebook defaultRenderMode defaultRunOptions "" input
                 out @?= input
             , testCase "non-haskell code blocks only => returns input unchanged" $ do
                 let input =
@@ -264,7 +262,7 @@ notebookTests =
                             , "more prose"
                             ]
                 out <-
-                    processNotebook defaultRenderOptions defaultRunOptions "" input
+                    processNotebook defaultRenderMode defaultRunOptions "" input
                 out @?= input
             ]
         , testGroup
@@ -286,8 +284,8 @@ notebookTests =
                 scrubCellOutput tn [0] out @?= out
             ]
         , testGroup
-            "Code style (gated by SCRIPTHS_INTEGRATION=1)"
-            [ testCase "Removed code in final output" $ do
+            "Render mode (gated by SCRIPTHS_INTEGRATION=1)"
+            [ testCase "Document mode replaces code with raw output" $ do
                 gated <- lookupEnv "SCRIPTHS_INTEGRATION"
                 case gated of
                     Nothing -> pure ()
@@ -301,15 +299,17 @@ notebookTests =
                                     ]
                         result <-
                             processNotebook
-                                (RenderOptions RemoveCode defaultOutputStyle)
+                                RenderDocument
                                 defaultRunOptions
                                 ""
                                 input
                         result
                             @?= T.unlines
                                 [ "# Title"
-                                , "> <!-- scripths:mime text/plain -->"
-                                , "> 2"
+                                , ""
+                                , "<!-- scripths:mime text/plain -->"
+                                , "2"
+                                , "<!-- /scripths:mime -->"
                                 ]
             ]
         ]

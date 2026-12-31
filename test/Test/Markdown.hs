@@ -252,12 +252,12 @@ markdownTests =
             ]
         , testGroup
             "reassemble"
-            [ testCase "reassemble == reassembleWith defaultRenderOptions" $ do
+            [ testCase "reassemble == reassembleWith defaultRenderMode" $ do
                 let segs =
                         [ CodeBlock "hs" "x\n" (Just $ CodeOutput MimePlain "hi")
                         , Prose "p\n"
                         ]
-                reassemble segs @?= reassembleWith defaultRenderOptions segs
+                reassemble segs @?= reassembleWith defaultRenderMode segs
             , testCase "prose without output" $ do
                 let result = reassemble [Prose "Hello\n"]
                 result @?= "Hello\n"
@@ -316,20 +316,21 @@ markdownTests =
                 assertBool "middle before code2" (middleIdx < code2Idx)
             ]
         , testGroup
-            "Output style"
+            "RenderMode"
             [ testGroup
-                "raw"
-                [ testCase "raw output drops the blockquote prefix" $ do
+                "raw and document"
+                [ testCase "RenderRaw drops the blockquote prefix while keeping the fence" $ do
                     let result =
                             reassembleWith
-                                (RenderOptions defaultCodeStyle OutputRaw)
+                                RenderRaw
                                 [CodeBlock "hs" "x\n" (Just $ CodeOutput MimePlain "hello")]
+                    assertBool "has fence" (T.isInfixOf "```hs" result)
                     assertBool "has raw output" (T.isInfixOf "hello" result)
                     assertBool "not quoted" (not (T.isInfixOf "> hello" result))
-                , testCase "remove-code + raw drops both the fence and the prefix" $ do
+                , testCase "RenderDocument drops both the fence and the blockquote prefix" $ do
                     let result =
                             reassembleWith
-                                (RenderOptions RemoveCode OutputRaw)
+                                RenderDocument
                                 [CodeBlock "hs" "x = 1\n" (Just $ CodeOutput MimePlain "hello")]
                     assertBool "has raw output" (T.isInfixOf "hello" result)
                     assertBool "no code fence" (not (T.isInfixOf "```" result))
@@ -362,7 +363,7 @@ markdownTests =
                     twice = roundTrip once
                 twice @?= once
             , testCase "raw output re-parses as output and is a fixed point" $ do
-                let raw = reassembleWith (RenderOptions DisplayCode OutputRaw)
+                let raw = reassembleWith RenderRaw
                     segs =
                         [CodeBlock "haskell" "x = 1\n" (Just $ CodeOutput MimePlain "a\n\nb")]
                     once = raw segs

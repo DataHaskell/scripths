@@ -1,6 +1,43 @@
 # Revision history for scripths
 
 
+## 0.5.7.0 -- 2026-12-30
+* **Unified Markdown render mode (`--mode`)**: replaced the two-flag
+  `--code-style` / `--output-style` options (and `CodeStyle`, `OutputStyle`,
+  `RenderOptions`) with a single `--mode=notebook|raw|document` flag and
+  `RenderMode` (`RenderNotebook`, `RenderRaw`, `RenderDocument`).
+  `--mode=document` replaces executed code blocks with their raw unquoted
+  output (ideal for generating manuals/reports); `--in-place` rejects
+  `--mode=document`.
+* **API discovery subcommands (`ScriptHs.Discovery`)**: added `scripths search`,
+  `browse` (with repeatable `-m`/`--match` filters), `info`, and `type`,
+  sharing the exact package resolution plan with script execution and
+  supporting `--project`, `--limit`, and `--json`.
+* **Static `:import` directives (`ScriptHs.Import`)**: import local files,
+  Markdown `#Fragment` sections, or `sha256:`-pinned/cached remote URLs via
+  `:import <path-or-url>[#Fragment] as <Mod> [sha256:<hex>]`, controlled by
+  `--frozen`, `--refresh-imports`, and `--no-remote-imports`.
+* **Structured diagnostics & `--json` output (`ScriptHs.Json`,
+  `ScriptHs.Diagnostic`)**: zero-dependency JSON codec and versioned
+  machine-readable run/discovery output, parsing GHC `-fdiagnostics-as-json`
+  with error codes, locations, and compiler suggestions.
+* **Execution engine overhaul (`ScriptHs.Run`)**: structured `executeScript` /
+  `executeCells` API, bounded execution (`--timeout`, `--max-output` UTF-8 byte
+  cap), live stdout streaming, direct `ghci` fast path when no Cabal packages
+  are required, reusable workspace/package-db staleness detection, isolated
+  per-run build directories for safe parallel execution, and `--offline` mode.
+* **CLI ergonomics**: added `-e`/`--eval` (repeatable, with inline `import ...;`
+  splitting), stdin (`-`) execution, `-d`/`--dep`, `--project` alias for
+  `--package`, `--verbose`, `help <topic>`, and subcommand typo suggestions.
+* **Strict portable notebook replay & atomic writes (`ScriptHs.Notebook`)**:
+  `--strict` fails on any cell error and rejects non-portable features;
+  `-o` / `--in-place` now write atomically.
+* **Parser, renderer, and Markdown fixes**: leading `#!` shebang support with
+  preserved line numbers, multi-line `import` continuations, multi-line type
+  signatures, additional declaration keywords (`infix*`, `foreign`, `pattern`,
+  `deriving`), `LANGUAGE`/`OPTIONS_GHC` pragma translation for GHCi, improved
+  multi-line `let … in …` handling, and O(n) Markdown prose parsing.
+
 ## 0.5.6.0 -- 2026-12-28
 * Type signatures naming several variables (`a, b :: Int`) or operators
   (`(<+>), plus :: Int -> Int -> Int`) are recognised as declarations, so they

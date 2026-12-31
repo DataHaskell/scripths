@@ -36,8 +36,7 @@ data Args = Args
     , argInPlace :: Bool
     , argHelp :: Bool
     , argVersion :: Bool
-    , argCodeStyle :: CodeStyle
-    , argOutputStyle :: OutputStyle
+    , argRenderMode :: RenderMode
     , argFrozen :: Bool
     , argOffline :: Bool
     , argRefreshImports :: Bool
@@ -65,8 +64,7 @@ emptyArgs =
         , argInPlace = False
         , argHelp = False
         , argVersion = False
-        , argCodeStyle = DisplayCode
-        , argOutputStyle = OutputQuoted
+        , argRenderMode = defaultRenderMode
         , argFrozen = False
         , argOffline = False
         , argRefreshImports = False
@@ -156,22 +154,16 @@ parseArgs = go False emptyArgs
         | tok == "-i" || tok == "--in-place" = go False a{argInPlace = True} rest
         | tok == "-h" || tok == "--help" = go False a{argHelp = True} rest
         | tok == "-v" || tok == "--version" = go False a{argVersion = True} rest
-        | tok == "--code-style" = case rest of
-            (d : rest') -> case parseCodeStyle d of
-                Just codeStyle -> go False a{argCodeStyle = codeStyle} rest'
-                Nothing -> Left ("Could not parse code style: " ++ d)
-            [] -> Left (tok ++ " requires a code style")
-        | Just d <- stripFlag "--code-style=" tok = case parseCodeStyle d of
-            Just codeStyle -> go False a{argCodeStyle = codeStyle} rest
-            Nothing -> Left ("Could not parse code style: " ++ d)
-        | tok == "--output-style" = case rest of
-            (d : rest') -> case parseOutputStyle d of
-                Just outStyle -> go False a{argOutputStyle = outStyle} rest'
-                Nothing -> Left ("Could not parse output style: " ++ d)
-            [] -> Left (tok ++ " requires an output style")
-        | Just d <- stripFlag "--output-style=" tok = case parseOutputStyle d of
-            Just outStyle -> go False a{argOutputStyle = outStyle} rest
-            Nothing -> Left ("Could not parse output style: " ++ d)
+        | tok == "--mode" = case rest of
+            (m : rest') -> case parseRenderMode m of
+                Just mode -> go False a{argRenderMode = mode} rest'
+                Nothing ->
+                    Left ("invalid --mode value: " ++ m ++ " (expected notebook, raw, or document)")
+            [] -> Left "--mode requires a mode (notebook, raw, or document)"
+        | Just m <- stripFlag "--mode=" tok = case parseRenderMode m of
+            Just mode -> go False a{argRenderMode = mode} rest
+            Nothing ->
+                Left ("invalid --mode value: " ++ m ++ " (expected notebook, raw, or document)")
         | tok == "-" = assignPositional False a "-" rest
         | "-" `isPrefixOf` tok =
             if needsDiscoveryQuery a && not ("--" `isPrefixOf` tok)

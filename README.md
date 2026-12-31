@@ -55,11 +55,14 @@ scripths --offline solve.ghci
 # Refresh a Markdown notebook in place (strict mode fails on any cell error)
 scripths -i report.md
 scripths --strict -i report.md
+
+# Render a Markdown template to a finished document (code replaced by raw output)
+scripths --mode=document -o MANUAL.md base/MANUAL.md
 ```
 
 When `-o` / `--output` is provided for Markdown files, the result is written to that path. Otherwise it is printed to stdout. With `-i` / `--in-place` the notebook is rewritten in place: any previously rendered output is stripped and replaced, and re-running is idempotent (it does not accumulate blank lines). `-i` is only valid for `.md` / `.markdown` notebooks and cannot be combined with `-o`.
 
-Rendered notebooks can be styled: `--code-style=remove` omits the code fences from the output (results only, e.g. for exporting a report), and `--output-style=raw` emits captured output verbatim instead of as a block quote. The defaults are `display` and `quoted`.
+Rendered notebooks support three presentation modes via `--mode`: `notebook` (default — keep code fences and blockquote output), `raw` (keep code fences and emit raw unquoted output), and `document` (replace code fences with raw unquoted output, e.g. for generating manuals or reports). `--mode=document` cannot be combined with `--in-place`.
 
 The file extension determines the mode. `.ghci` / `hs` files are parsed and executed as a standalone GHCi script. `.md` / `.markdown` files are processed as a notebook with captured output. Run `scripths --help` for the full option and directive list, or `scripths --version` to print the version.
 

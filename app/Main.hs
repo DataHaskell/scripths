@@ -116,11 +116,7 @@ runCommand a = case argCommand a of
 runExecution :: Args -> IO ()
 runExecution a = do
     opts <- buildRunOptions a
-    let renderOpts =
-            RenderOptions
-                { renderCodeStyle = argCodeStyle a
-                , renderOutputStyle = argOutputStyle a
-                }
+    let mode = argRenderMode a
     case argEval a of
         exprs@(_ : _) -> do
             when (isJust (argScript a)) $
@@ -147,7 +143,7 @@ runExecution a = do
                 outPath <- resolveOutput a path
                 contents <- TIO.readFile path
                 unless (argJson a) (warnIfNewer path contents)
-                dispatch (argJson a) renderOpts opts path contents outPath
+                dispatch (argJson a) mode opts path contents outPath
 
 runStdin :: Args -> RunOptions -> IO ()
 runStdin a opts = do
@@ -209,10 +205,10 @@ resolveOutput :: Args -> FilePath -> IO (Maybe FilePath)
 resolveOutput a path
     | argInPlace a && isJust (argOutput a) =
         dieInvalid (argJson a) "--in-place cannot be combined with -o/--output"
-    | argInPlace a && argCodeStyle a == RemoveCode =
+    | argInPlace a && argRenderMode a == RenderDocument =
         dieInvalid
             (argJson a)
-            "--in-place cannot be combined with --code-style=remove (would delete source code blocks)"
+            "--in-place cannot be combined with --mode=document (would delete source code blocks)"
     | argInPlace a =
         if isNotebook path
             then pure (Just path)
@@ -240,29 +236,29 @@ expandEvalImports = T.intercalate "\n" . go . T.stripStart
 
 dispatch ::
     Bool ->
-    RenderOptions ->
+    RenderMode ->
     RunOptions ->
     FilePath ->
     T.Text ->
     Maybe FilePath ->
     IO ()
-dispatch asJson renderOpts opts path contents outputPath =
+dispatch asJson mode opts path contents outputPath =
     case takeExtension path of
-        ".md" -> dispatchNotebook asJson renderOpts opts path contents outputPath
-        ".markdown" -> dispatchNotebook asJson renderOpts opts path contents outputPath
+        ".md" -> dispatchNotebook asJson mode opts path contents outputPath
+        ".markdown" -> dispatchNotebook asJson mode opts path contents outputPath
         _ -> do
             let (sf, numbered) = parseScriptNumbered contents
             runScriptWithMode asJson opts path sf numbered
 
 dispatchNotebook ::
     Bool ->
-    RenderOptions ->
+    RenderMode ->
     RunOptions ->
     FilePath ->
     T.Text ->
     Maybe FilePath ->
     IO ()
-dispatchNotebook asJson renderOpts opts path rawContents outputPath
+dispatchNotebook asJson mode opts path rawContents outputPath
     | asJson = do
         let contents = stripBom rawContents
         case validatePortableNotebook contents of
@@ -270,14 +266,14 @@ dispatchNotebook asJson renderOpts opts path rawContents outputPath
                 dieInvalidJson
                     ("unsupported replay feature: " ++ T.unpack (T.intercalate "; " reasons))
             Right () -> do
-                (res, outputMd) <- executeNotebook renderOpts opts path contents
+                (res, outputMd) <- executeNotebook mode opts path contents
                 when (rrExitCode res == 0) $
                     case outputPath of
                         Nothing -> pure ()
                         Just out -> writeFileAtomic out (stampVersion NotebookTag outputMd)
                 TIO.putStrLn (encodeRunResultJson res)
                 exitForCode (rrExitCode res)
-    | otherwise = runNotebookContents renderOpts opts path rawContents outputPath
+    | otherwise = runNotebookContents mode opts path rawContents outputPath
 
 {- | Resolve a @--package@\/@--project@ dir or @cabal.project@ file to one or
 more absolute package root directories.
@@ -485,8 +481,7 @@ notebooksHelpText =
         [ "Markdown notebook options:"
         , "  -o FILE, --output=FILE         write rendered notebook output to FILE"
         , "  -i, --in-place                 rewrite the Markdown notebook in place (atomic)"
-        , "  --code-style=display|remove    code fence style (default: display)"
-        , "  --output-style=quoted|raw      output block style (default: quoted)"
+        , "  --mode=notebook|raw|document   Markdown render mode (default: notebook)"
         , "  --strict                       fail on any cell error; reject non-portable features"
         , ""
         , "Example:"

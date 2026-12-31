@@ -64,7 +64,7 @@ integrationTests =
                             ]
                 out <-
                     processNotebook
-                        defaultRenderOptions
+                        defaultRenderMode
                         defaultRunOptions
                         "/tmp/scripths-integration.md"
                         nb
@@ -108,7 +108,7 @@ integrationTests =
                             ]
                 out <-
                     processNotebook
-                        defaultRenderOptions
+                        defaultRenderMode
                         defaultRunOptions
                         (dir </> "runner.md")
                         nb
@@ -270,9 +270,9 @@ integrationTests =
                             , "```"
                             ]
                 (r1, md1) <-
-                    executeNotebook defaultRenderOptions defaultRunOptions "/tmp/scripths-r6.md" nb
+                    executeNotebook defaultRenderMode defaultRunOptions "/tmp/scripths-r6.md" nb
                 (r2, md2) <-
-                    executeNotebook defaultRenderOptions defaultRunOptions "/tmp/scripths-r6.md" md1
+                    executeNotebook defaultRenderMode defaultRunOptions "/tmp/scripths-r6.md" md1
                 rrExitCode r1 @?= 0
                 rrExitCode r2 @?= 0
                 md1 @?= md2
@@ -292,7 +292,7 @@ integrationTests =
                             ]
                     opts = defaultRunOptions{roMaxOutputBytes = Just 32}
                 (res, _) <-
-                    executeNotebook defaultRenderOptions opts "/tmp/scripths-multicell-cap.md" nb
+                    executeNotebook defaultRenderMode opts "/tmp/scripths-multicell-cap.md" nb
                 rrExitCode res @?= 0
                 case rrCells res of
                     [c1, c2] -> do

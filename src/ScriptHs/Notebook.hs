@@ -47,7 +47,7 @@ import ScriptHs.Diagnostic (
 import ScriptHs.Markdown (
     CodeOutput (..),
     MimeType (..),
-    RenderOptions,
+    RenderMode,
     Segment (..),
     parseMarkdown,
     reassembleWith,
@@ -79,15 +79,15 @@ current scripths version tag at the top and written atomically so an
 interrupted or failed write preserves the original bytes (R6).
 -}
 runNotebook ::
-    RenderOptions -> RunOptions -> FilePath -> Maybe FilePath -> IO ()
-runNotebook renderOpts opts path outputPath = do
+    RenderMode -> RunOptions -> FilePath -> Maybe FilePath -> IO ()
+runNotebook mode opts path outputPath = do
     rawContents <- TIO.readFile path
-    runNotebookContents renderOpts opts path rawContents outputPath
+    runNotebookContents mode opts path rawContents outputPath
 
 -- | Like 'runNotebook', using already-read notebook contents (avoids re-reading non-seekable inputs).
 runNotebookContents ::
-    RenderOptions -> RunOptions -> FilePath -> Text -> Maybe FilePath -> IO ()
-runNotebookContents renderOpts opts path rawContents outputPath = do
+    RenderMode -> RunOptions -> FilePath -> Text -> Maybe FilePath -> IO ()
+runNotebookContents mode opts path rawContents outputPath = do
     let contents = stripBom rawContents
     when (roStrict opts) $
         case validatePortableNotebook contents of
@@ -97,7 +97,7 @@ runNotebookContents renderOpts opts path rawContents outputPath = do
                     reasons
                 exitWith (ExitFailure 2)
             Right () -> pure ()
-    (res, outputMd) <- executeNotebook renderOpts opts path contents
+    (res, outputMd) <- executeNotebook mode opts path contents
     if roStrict opts && rrExitCode res /= 0
         then do
             mapM_
@@ -154,8 +154,8 @@ stripBom t = fromMaybe t (T.stripPrefix "\65279" t)
 both the structured 'RunResult' and the reassembled Markdown document.
 -}
 executeNotebook ::
-    RenderOptions -> RunOptions -> FilePath -> Text -> IO (RunResult, Text)
-executeNotebook renderOpts opts notebookPath contents = do
+    RenderMode -> RunOptions -> FilePath -> Text -> IO (RunResult, Text)
+executeNotebook mode opts notebookPath contents = do
     let indexedSegments = zip [0 ..] (parseMarkdown contents)
         hsBlocks =
             [ (i, parseScriptNumbered code)
@@ -187,7 +187,7 @@ executeNotebook renderOpts opts notebookPath contents = do
                     | ((i, _), cr) <- zip hsBlocks (rrCells res)
                     ]
                 blocksWithOutput = addOutputToSegments outputs indexedSegments
-            pure (res, reassembleWith renderOpts blocksWithOutput)
+            pure (res, reassembleWith mode blocksWithOutput)
 
 renderCellForMarkdown :: CellResult -> Text
 renderCellForMarkdown cr =
@@ -199,19 +199,19 @@ renderCellForMarkdown cr =
      in T.intercalate "\n" parts
 
 processNotebook ::
-    RenderOptions -> RunOptions -> FilePath -> Text -> IO Text
-processNotebook renderOpts opts notebookPath contents =
-    snd <$> executeNotebook renderOpts opts notebookPath contents
+    RenderMode -> RunOptions -> FilePath -> Text -> IO Text
+processNotebook mode opts notebookPath contents =
+    snd <$> executeNotebook mode opts notebookPath contents
 
 executeCodeCells ::
-    RenderOptions ->
+    RenderMode ->
     RunOptions ->
     FilePath ->
     CabalMeta ->
     IndexedSegments ->
     IndexedBlocks ->
     IO Text
-executeCodeCells renderOpts opts notebookPath meta allSegments codeBlocks = do
+executeCodeCells mode opts notebookPath meta allSegments codeBlocks = do
     let ghciScript0 = generatedMarkedScript "" codeBlocks
     nonce <- makeNonce ghciScript0
     let ghciScript = generatedMarkedScript nonce codeBlocks
@@ -224,7 +224,7 @@ executeCodeCells renderOpts opts notebookPath meta allSegments codeBlocks = do
                 (fmap (scrubCellOutput nonce indices))
                 (splitByMarkers nonce rawOutput indices)
         blocksWithOutput = addOutputToSegments outputs allSegments
-    pure $ reassembleWith renderOpts blocksWithOutput
+    pure $ reassembleWith mode blocksWithOutput
 
 {- | A per-run hex nonce woven into every cell-end marker so a cell's own output
 cannot spoof a marker and misattribute another cell's output. Mixes the process

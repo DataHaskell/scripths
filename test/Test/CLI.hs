@@ -4,6 +4,7 @@ import Test.Tasty (TestTree, testGroup)
 import Test.Tasty.HUnit (assertBool, assertFailure, testCase, (@?=))
 
 import ScriptHs.CLI.Types
+import ScriptHs.Markdown (RenderMode (..))
 
 expectRight :: (Show e) => Either e a -> IO a
 expectRight (Right x) = pure x
@@ -115,6 +116,15 @@ cliTests =
             , testCase "suggests closest subcommand on typo like 'browser DataFrame'" $ do
                 parseArgs ["browser", "DataFrame"]
                     @?= Left "unknown command 'browser' (did you mean 'browse'?)"
+            , testCase "parses --mode notebook|raw|document and rejects invalid values" $ do
+                a0 <- expectRight (parseArgs ["report.md"])
+                argRenderMode a0 @?= RenderNotebook
+                a1 <- expectRight (parseArgs ["--mode", "raw", "report.md"])
+                argRenderMode a1 @?= RenderRaw
+                a2 <- expectRight (parseArgs ["--mode=document", "report.md"])
+                argRenderMode a2 @?= RenderDocument
+                assertBool "bad mode" (isLeft (parseArgs ["--mode", "fancy", "report.md"]))
+                assertBool "missing mode" (isLeft (parseArgs ["--mode"]))
             , testCase "rejects invalid timeout and max-output" $ do
                 assertBool "bad timeout" (isLeft (parseArgs ["--timeout", "abc", "x.ghci"]))
                 assertBool

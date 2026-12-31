@@ -5,59 +5,34 @@ module ScriptHs.Markdown (
     reassembleWith,
     MimeType (..),
     CodeOutput (..),
-    CodeStyle (..),
-    parseCodeStyle,
-    defaultCodeStyle,
-    OutputStyle (..),
-    parseOutputStyle,
-    defaultOutputStyle,
-    RenderOptions (..),
-    defaultRenderOptions,
+    RenderMode (..),
+    parseRenderMode,
+    defaultRenderMode,
 ) where
 
 import Data.Text (Text)
 import qualified Data.Text as T
 
-{- |  Directs how the original code fences are styled
-  in the processed output.
+{- | Render-time presentation mode for Markdown notebooks; kept out of the
+parsed 'CodeOutput' content model and consumed only by 'reassembleWith'.
 -}
-data CodeStyle
-    = DisplayCode
-    | RemoveCode
+data RenderMode
+    = -- | Keep code fences and quote output in @> @ blockquotes (default).
+      RenderNotebook
+    | -- | Keep code fences and emit raw unquoted output.
+      RenderRaw
+    | -- | Replace code fences with raw unquoted output (for generated documents).
+      RenderDocument
     deriving (Eq, Ord, Show)
 
-parseCodeStyle :: String -> Maybe CodeStyle
-parseCodeStyle "display" = Just DisplayCode
-parseCodeStyle "remove" = Just RemoveCode
-parseCodeStyle _ = Nothing
+parseRenderMode :: String -> Maybe RenderMode
+parseRenderMode "notebook" = Just RenderNotebook
+parseRenderMode "raw" = Just RenderRaw
+parseRenderMode "document" = Just RenderDocument
+parseRenderMode _ = Nothing
 
-defaultCodeStyle :: CodeStyle
-defaultCodeStyle = DisplayCode
-
-data OutputStyle
-    = OutputQuoted
-    | OutputRaw
-    deriving (Eq, Ord, Show)
-
-parseOutputStyle :: String -> Maybe OutputStyle
-parseOutputStyle "quoted" = Just OutputQuoted
-parseOutputStyle "raw" = Just OutputRaw
-parseOutputStyle _ = Nothing
-
-defaultOutputStyle :: OutputStyle
-defaultOutputStyle = OutputQuoted
-
-{- | Render-time presentation choices; kept out of the parsed 'CodeOutput'
-content model. Consumed only by 'reassembleWith'.
--}
-data RenderOptions = RenderOptions
-    { renderCodeStyle :: CodeStyle
-    , renderOutputStyle :: OutputStyle
-    }
-    deriving (Eq, Show)
-
-defaultRenderOptions :: RenderOptions
-defaultRenderOptions = RenderOptions defaultCodeStyle defaultOutputStyle
+defaultRenderMode :: RenderMode
+defaultRenderMode = RenderNotebook
 
 data MimeType
     = MimeHtml
@@ -164,17 +139,18 @@ fenceCodeSegment lang output
     | T.null (T.strip output) = ""
     | otherwise = T.unlines ["", fence <> lang, T.stripEnd output, fence, ""]
 
--- | 'reassembleWith' under 'defaultRenderOptions'; the back-compatible default.
+-- | 'reassembleWith' under 'defaultRenderMode'; the back-compatible default.
 reassemble :: [Segment] -> Text
-reassemble = reassembleWith defaultRenderOptions
+reassemble = reassembleWith defaultRenderMode
 
 {- | Render segments back to markdown idempotently (a @--in-place@ re-run is a
 fixed point): seam blank runs collapse to one and leading/trailing blanks are
-trimmed. Output re-parses under every style — 'OutputRaw' is bounded by a
-closing 'endMarker', and 'RemoveCode' leaves no fence so a re-run is a no-op.
+trimmed. Output re-parses under every mode — 'RenderRaw' and 'RenderDocument'
+are bounded by a closing 'endMarker', and 'RenderDocument' leaves no fence so a
+re-run is a no-op.
 -}
-reassembleWith :: RenderOptions -> [Segment] -> Text
-reassembleWith opts = finalize . foldr (joinSeam . renderSegment opts) ""
+reassembleWith :: RenderMode -> [Segment] -> Text
+reassembleWith mode = finalize . foldr (joinSeam . renderSegment mode) ""
   where
     joinSeam "" acc = acc
     joinSeam piece "" = piece
@@ -188,20 +164,18 @@ reassembleWith opts = finalize . foldr (joinSeam . renderSegment opts) ""
         let stripped = T.dropWhileEnd (== '\n') (T.dropWhile (== '\n') t)
          in if T.null stripped then "" else stripped <> "\n"
 
-renderSegment :: RenderOptions -> Segment -> Text
+renderSegment :: RenderMode -> Segment -> Text
 renderSegment _ (Prose t) = t
 renderSegment _ (CodeBlock lang code Nothing) = fenceCodeSegment lang code
-renderSegment opts (CodeBlock lang code (Just output)) =
-    let codeFence = case renderCodeStyle opts of
-            DisplayCode -> fenceCodeSegment lang code
-            RemoveCode -> mempty
-     in codeFence <> blockQuote (renderOutputStyle opts) output
+renderSegment mode (CodeBlock lang code (Just output)) = case mode of
+    RenderNotebook -> fenceCodeSegment lang code <> renderOutput True output
+    RenderRaw -> fenceCodeSegment lang code <> renderOutput False output
+    RenderDocument -> renderOutput False output
 
-blockQuote :: OutputStyle -> CodeOutput -> Text
-blockQuote outputStyle (CodeOutput mimeType t) =
-    case outputStyle of
-        OutputQuoted -> T.unlines (map quote (marker : body)) <> "\n"
-        OutputRaw -> T.unlines (marker : body ++ [endMarker]) <> "\n"
+renderOutput :: Bool -> CodeOutput -> Text
+renderOutput quoted (CodeOutput mimeType t)
+    | quoted = T.unlines (map quote (marker : body)) <> "\n"
+    | otherwise = T.unlines (marker : body ++ [endMarker]) <> "\n"
   where
     marker = mimeMarker <> mimeIndicator mimeType <> " -->"
     body = reverse $ dropWhile T.null $ reverse (T.lines t)
