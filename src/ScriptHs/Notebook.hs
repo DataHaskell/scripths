@@ -26,13 +26,10 @@ module ScriptHs.Notebook (
 
 import Control.Monad (when)
 import Data.Bifunctor (Bifunctor (second))
-import Data.Bits (xor)
-import Data.Char (ord)
 import Data.Maybe (fromMaybe)
 import Data.Text (Text)
 import qualified Data.Text as T
 import qualified Data.Text.IO as TIO
-import Data.Word (Word32)
 import Numeric (showHex)
 import System.CPUTime (getCPUTime)
 import System.Exit (ExitCode (..), exitWith)
@@ -49,6 +46,9 @@ import ScriptHs.Markdown (
     MimeType (..),
     RenderMode,
     Segment (..),
+    fenceLanguage,
+    isHaskell,
+    isPython,
     parseMarkdown,
     reassembleWith,
  )
@@ -60,6 +60,7 @@ import ScriptHs.Parser (
     parseScript,
     parseScriptNumbered,
  )
+import ScriptHs.Paths (fnv1aText)
 import ScriptHs.Render (lineText)
 import ScriptHs.Repl (scripthsIO, scrubInternalNames)
 import ScriptHs.Run (
@@ -234,10 +235,7 @@ makeNonce :: [Line] -> IO Text
 makeNonce ls = do
     t <- getCPUTime
     let seed = T.pack (show t) <> T.concat (map lineText ls)
-    pure (T.pack (showHex (fnv1a seed) ""))
-
-fnv1a :: Text -> Word32
-fnv1a = T.foldl' (\h c -> (h `xor` fromIntegral (ord c)) * 16777619) 2166136261
+    pure (T.pack (showHex (fnv1aText seed) ""))
 
 scrubCellOutput :: Text -> [Int] -> Text -> Text
 scrubCellOutput nonce indices =
@@ -293,21 +291,3 @@ splitByMarkers nonce remaining (idx : rest) =
 mkMarker :: Text -> Int -> Text
 mkMarker nonce n =
     "---SCRIPTHS_BLOCK_" <> nonce <> "_" <> T.pack (show n) <> "_END---"
-
-isHaskell :: Text -> Bool
-isHaskell lang = fenceLanguage lang `elem` ["haskell", "hs"]
-
-isPython :: Text -> Bool
-isPython lang = fenceLanguage lang `elem` ["python", "py"]
-
-fenceLanguage :: Text -> Text
-fenceLanguage lang =
-    let stripped = T.strip lang
-        inner = case T.stripPrefix "{" stripped of
-            Just s -> T.takeWhile (/= '}') s
-            Nothing -> stripped
-        token = case T.words inner of
-            (t : _) -> t
-            [] -> ""
-        base = T.takeWhile (/= ':') (T.dropWhile (== '.') token)
-     in T.toLower base

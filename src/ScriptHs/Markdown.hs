@@ -8,6 +8,9 @@ module ScriptHs.Markdown (
     RenderMode (..),
     parseRenderMode,
     defaultRenderMode,
+    fenceLanguage,
+    isHaskell,
+    isPython,
 ) where
 
 import Data.Text (Text)
@@ -202,3 +205,22 @@ mimeFromTag t
         -- The part after "mime " up to the ";base64", regardless of marker name.
         MimeImage (T.strip (T.takeWhile (/= ';') (snd (T.breakOnEnd "mime " t))))
     | otherwise = MimePlain
+
+-- | Extract the normalized language token from a Markdown fence info string.
+fenceLanguage :: Text -> Text
+fenceLanguage lang =
+    let stripped = T.strip lang
+        inner = case T.stripPrefix "{" stripped of
+            Just s -> T.takeWhile (/= '}') s
+            Nothing -> stripped
+        token = case T.words inner of
+            (t : _) -> t
+            [] -> ""
+        base = T.takeWhile (/= ':') (T.dropWhile (== '.') token)
+     in T.toLower base
+
+isHaskell :: Text -> Bool
+isHaskell lang = fenceLanguage lang `elem` ["haskell", "hs"]
+
+isPython :: Text -> Bool
+isPython lang = fenceLanguage lang `elem` ["python", "py"]
