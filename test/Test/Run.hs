@@ -1,19 +1,39 @@
 module Test.Run (runTests) where
 
 import Data.Char (isAsciiLower, isDigit)
-import Data.List (isInfixOf, isPrefixOf)
+import Data.List (isInfixOf, isPrefixOf, sort)
 import qualified Data.Text as T
+import qualified Data.Text.IO as TIO
+import Data.Time.Calendar (fromGregorian)
+import Data.Time.Clock (UTCTime (..))
+import System.Directory (
+    canonicalizePath,
+    createDirectoryIfMissing,
+    getTemporaryDirectory,
+    removeDirectoryRecursive,
+ )
+import System.FilePath ((</>))
 import Test.Tasty (TestTree, testGroup)
-import Test.Tasty.HUnit (assertBool, testCase, (@?=))
+import Test.Tasty.HUnit (assertBool, assertFailure, testCase, (@?=))
 
 import ScriptHs.Parser (CabalMeta (..), Line (..), SourceRepoPin (..))
 import ScriptHs.Run (
+    PkgDbInfo (..),
+    PkgDbState (..),
+    WorkspacePkgFlag (..),
     cabalArgs,
+    cabalExecGhciArgs,
     deriveProjectName,
+    extraDepsMissingFromEnv,
+    isPkgPrefixOf,
+    propagateDownstreamStaleness,
     renderCabalFile,
+    renderCabalFileWithModules,
     renderCabalProject,
+    resolvePackageTarget,
     scriptGhciBody,
     usesTemplateHaskell,
+    workspaceLinkerErrorHint,
  )
 
 emptyMeta :: CabalMeta
@@ -153,6 +173,9 @@ runTests =
                     txt = renderCabalFile "p" ["granite"] meta
                     occurrences = length (filter (== "granite") (words' txt))
                 occurrences @?= 1
+            , testCase "renders other-modules when imported modules are present" $ do
+                let txt = T.pack (renderCabalFileWithModules "p" [] ["T", "Sol"] emptyMeta)
+                assertBool "other-modules" (T.isInfixOf "other-modules:       T, Sol" txt)
             ]
         , testGroup
             "usesTemplateHaskell"
@@ -187,6 +210,130 @@ runTests =
                             "f.ghci"
                             [(1, Import "import Data.Text"), (5, HaskellLine "x = 1")]
                 assertBool "import not pragma'd" (not (T.isInfixOf "{-# LINE 1 " body))
+            ]
+        , testGroup
+            "resolvePackageTarget"
+            [ testCase
+                "prefers cabal.project over root .cabal and expands globs & .cabal entries"
+                $ do
+                    sysTmp <- getTemporaryDirectory
+                    let root = sysTmp </> "scripths-multi-pkg-test"
+                    createDirectoryIfMissing True (root </> "pkg-a")
+                    createDirectoryIfMissing True (root </> "pkg-b")
+                    createDirectoryIfMissing True (root </> "nested" </> "pkg-c")
+                    TIO.writeFile (root </> "root.cabal") "name: root\n"
+                    TIO.writeFile (root </> "pkg-a" </> "pkg-a.cabal") "name: pkg-a\n"
+                    TIO.writeFile (root </> "pkg-b" </> "pkg-b.cabal") "name: pkg-b\n"
+                    TIO.writeFile (root </> "nested" </> "pkg-c" </> "pkg-c.cabal") "name: pkg-c\n"
+                    TIO.writeFile
+                        (root </> "cabal.project")
+                        ( T.unlines
+                            [ "packages:"
+                            , "  ."
+                            , "  pkg-*"
+                            , "  nested/*/*.cabal"
+                            ]
+                        )
+                    resDir <- resolvePackageTarget root
+                    resFile <- resolvePackageTarget (root </> "cabal.project")
+                    expected <-
+                        sort
+                            <$> mapM
+                                canonicalizePath
+                                [root, root </> "pkg-a", root </> "pkg-b", root </> "nested" </> "pkg-c"]
+                    removeDirectoryRecursive root
+                    case resDir of
+                        Right ds -> sort ds @?= expected
+                        Left err -> assertFailure ("expected Right for dir, got Left: " ++ err)
+                    case resFile of
+                        Right ds -> sort ds @?= expected
+                        Left err -> assertFailure ("expected Right for cabal.project file, got Left: " ++ err)
+            ]
+        , testGroup
+            "workspace ABI staleness"
+            [ testCase "isPkgPrefixOf does not confuse dataframe with dataframe-core" $ do
+                isPkgPrefixOf "dataframe" "dataframe-3.12.0.0-inplace.conf" @?= True
+                isPkgPrefixOf "dataframe" "dataframe-core-2.10.0.0-inplace.conf" @?= False
+                isPkgPrefixOf "dataframe-core" "dataframe-core-2.10.0.0-inplace.conf" @?= True
+            , testCase
+                "propagateDownstreamStaleness marks downstream stale when upstream was rebuilt newer"
+                $ do
+                    let t1 = UTCTime (fromGregorian 2026 1 1) 100
+                        t2 = UTCTime (fromGregorian 2026 1 1) 200
+                        t3 = UTCTime (fromGregorian 2026 1 1) 300
+                        -- core was rebuilt at t3, newer than ops (t1) and root (t2)
+                        entries =
+                            [ ("dataframe-core", PkgDbInfo PkgFresh (Just t3) [] Nothing)
+                            ,
+                                ( "dataframe-operations"
+                                , PkgDbInfo PkgFresh (Just t1) ["dataframe-core-2.10.0.0-inplace"] Nothing
+                                )
+                            ,
+                                ( "dataframe"
+                                , PkgDbInfo PkgFresh (Just t2) ["dataframe-operations-2.10.0.0-inplace"] Nothing
+                                )
+                            ]
+                        res = [(nm, pdiState i) | (nm, i) <- propagateDownstreamStaleness entries]
+                    res
+                        @?= [ ("dataframe-core", PkgFresh)
+                            , ("dataframe-operations", PkgStale)
+                            , ("dataframe", PkgStale)
+                            ]
+            , testCase "propagateDownstreamStaleness leaves consistent chain fresh" $ do
+                let t1 = UTCTime (fromGregorian 2026 1 1) 100
+                    t2 = UTCTime (fromGregorian 2026 1 1) 200
+                    t3 = UTCTime (fromGregorian 2026 1 1) 300
+                    entries =
+                        [ ("dataframe-core", PkgDbInfo PkgFresh (Just t1) [] Nothing)
+                        ,
+                            ( "dataframe-operations"
+                            , PkgDbInfo PkgFresh (Just t2) ["dataframe-core-2.10.0.0-inplace"] Nothing
+                            )
+                        ,
+                            ( "dataframe"
+                            , PkgDbInfo PkgFresh (Just t3) ["dataframe-operations-2.10.0.0-inplace"] Nothing
+                            )
+                        ]
+                    res = [(nm, pdiState i) | (nm, i) <- propagateDownstreamStaleness entries]
+                res
+                    @?= [ ("dataframe-core", PkgFresh)
+                        , ("dataframe-operations", PkgFresh)
+                        , ("dataframe", PkgFresh)
+                        ]
+            , testCase "workspaceLinkerErrorHint proposes remedy on undefined symbol errors" $ do
+                let err = "libHSdataframe-operations.so: undefined symbol: foo_info"
+                case workspaceLinkerErrorHint "/code/dataframe" err of
+                    Just h ->
+                        assertBool
+                            "mentions dist-newstyle"
+                            ("/code/dataframe/dist-newstyle" `T.isInfixOf` h)
+                    Nothing -> assertFailure "expected Just hint"
+                workspaceLinkerErrorHint "/code/dataframe" "ordinary compile error" @?= Nothing
+            , testCase
+                "extraDepsMissingFromEnv omits packages already exposed in GHC_ENVIRONMENT"
+                $ do
+                    let envUnits =
+                            [ "dataframe-3.12.0.0-inplace"
+                            , "time-1.12.2-77d4"
+                            , "text-2.1.3-3792"
+                            ]
+                    extraDepsMissingFromEnv envUnits ["time", "text", "split"] @?= ["split"]
+                    extraDepsMissingFromEnv envUnits ["time"] @?= []
+            , testCase
+                "cabalExecGhciArgs uses -package-id for unit IDs and -package for extra deps"
+                $ do
+                    let args =
+                            cabalExecGhciArgs
+                                False
+                                False
+                                "/ws"
+                                [ExposePackageId "dataframe-3.12.0.0-inplace", ExposePackage "split"]
+                                emptyMeta
+                                "/tmp/run.ghci"
+                    assertBool
+                        "has -package-id"
+                        ("-package-id" `elem` args && "dataframe-3.12.0.0-inplace" `elem` args)
+                    assertBool "has -package split" ("-package" `elem` args && "split" `elem` args)
             ]
         ]
   where
