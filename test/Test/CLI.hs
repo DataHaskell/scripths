@@ -1,8 +1,10 @@
 module Test.CLI (cliTests) where
 
+import Data.List (isInfixOf)
 import Test.Tasty (TestTree, testGroup)
 import Test.Tasty.HUnit (assertBool, assertFailure, testCase, (@?=))
 
+import ScriptHs.CLI.Help (helpText)
 import ScriptHs.CLI.Types
 import ScriptHs.Markdown (RenderMode (..))
 
@@ -154,6 +156,15 @@ cliTests =
                 parseByteSize "2MB" @?= Just (2 * 1024 * 1024)
                 parseByteSize "0KB" @?= Nothing
                 parseByteSize "huge" @?= Nothing
+            ]
+        , testGroup
+            "helpText"
+            [ testCase "explains top-level GHCi execution, warns against main, and prefers <<'EOF'" $ do
+                let txt = helpText "scripths"
+                assertBool "mentions GHCi scripts" ("GHCi scripts" `isInfixOf` txt)
+                assertBool "mentions top level" ("top level" `isInfixOf` txt)
+                assertBool "warns against main" ("no 'main'" `isInfixOf` txt)
+                assertBool "prefers <<'EOF' over -e" ("<<'EOF'" `isInfixOf` txt)
             ]
         ]
   where
