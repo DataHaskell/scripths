@@ -1,0 +1,17 @@
+-- scripths: 0.5.7.0
+-- Demonstrates static :import in a standalone .ghci script, including
+-- transitive imports and automatic merging of '-- cabal:' dependencies.
+:import ./lib/stats.hs as Stats
+:import ./lib/checks.hs as Checks
+
+import qualified Data.Text.IO as TIO
+
+samples :: [Double]
+samples = [2, 4, 4, 4, 5, 5, 7, 9]
+
+TIO.putStrLn (Stats.summarize "samples" samples)
+
+Checks.runCases
+    [ ("mean of samples", Checks.checkMean samples 5.0)
+    , ("variance of samples", Checks.assertClose 1e-9 4.0 (Stats.variance samples))
+    ]
