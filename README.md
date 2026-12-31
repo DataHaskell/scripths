@@ -24,7 +24,37 @@ cabal install scripths
 ## CLI Usage
 
 ```
-scripths [-o FILE | --output=FILE] [-i | --in-place] [-p DIR | --package DIR]... [--no-local-project] [--code-style=display|remove] [--output-style=quoted|raw] [-h | --help] [-v | --version] <script>
+scripths [OPTIONS] [<script> | -e EXPR]
+scripths <search|browse|info|type> <QUERY> [OPTIONS]
+```
+
+### Examples
+
+```bash
+# Evaluate an expression
+scripths -e 'sum [1..100]'
+
+# Run from stdin with extra dependencies
+scripths -d text <<'EOF'
+import qualified Data.Text as T
+T.length (T.pack "hello")
+EOF
+
+# Discover APIs in a local package
+scripths search 'batch' --project ./orchard
+scripths browse Orchard.Batch --project ./orchard
+scripths info Orchard.Batch.packAll --project ./orchard
+scripths type 'Orchard.Batch.packAll [1,2,3 :: Int]' --project ./orchard
+
+# Machine-readable JSON output with timeout and output limit
+scripths --json --timeout 30s --max-output 16KB solve.ghci
+
+# Offline execution (fails without fetching missing packages)
+scripths --offline solve.ghci
+
+# Refresh a Markdown notebook in place (strict mode fails on any cell error)
+scripths -i report.md
+scripths --strict -i report.md
 ```
 
 When `-o` / `--output` is provided for Markdown files, the result is written to that path. Otherwise it is printed to stdout. With `-i` / `--in-place` the notebook is rewritten in place: any previously rendered output is stripped and replaced, and re-running is idempotent (it does not accumulate blank lines). `-i` is only valid for `.md` / `.markdown` notebooks and cannot be combined with `-o`.

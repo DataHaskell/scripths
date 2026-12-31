@@ -1,28 +1,58 @@
+{-# LANGUAGE OverloadedStrings #-}
+
 module Main where
 
 import Control.Monad (unless, when)
+import Data.List (nub)
 import Data.Maybe (isJust)
 import qualified Data.Text as T
 import qualified Data.Text.IO as TIO
 import System.Directory (
-    doesDirectoryExist,
     doesFileExist,
-    listDirectory,
-    makeAbsolute,
+    getCurrentDirectory,
  )
 import System.Environment (getArgs, getProgName)
-import System.Exit (exitFailure, exitSuccess)
-import System.FilePath (takeExtension)
-import System.IO (hPutStrLn, stderr)
+import System.Exit (ExitCode (..), exitSuccess, exitWith)
+import System.FilePath (takeExtension, (</>))
+import System.IO (hIsTerminalDevice, hPutStrLn, stderr, stdin)
 
 import ScriptHs.CLI.Types
+import ScriptHs.Diagnostic (
+    RunResult (..),
+    RunStatus (..),
+    encodeRunResultJson,
+ )
+import ScriptHs.Discovery (
+    DiscoveryResult (..),
+    browseModuleFiltered,
+    encodeDiscoveryJson,
+    infoSymbol,
+    renderDiscoveryText,
+    searchApi,
+    typeExpr,
+ )
+import ScriptHs.Import (ImportPolicy (..), defaultImportPolicy)
 import ScriptHs.Markdown
-import ScriptHs.Notebook (runNotebook)
-import ScriptHs.Parser (parseScriptNumbered)
-import ScriptHs.Run (RunOptions (..), defaultRunOptions, runScript)
+import ScriptHs.Notebook (
+    executeNotebook,
+    runNotebookContents,
+    stripBom,
+    validatePortableNotebook,
+ )
+import ScriptHs.Parser (Line, ScriptFile, parseScriptNumbered)
+import ScriptHs.Run (
+    RunOptions (..),
+    defaultRunOptions,
+    executeScript,
+    resolvePackageTarget,
+    runScript,
+    writeFileAtomic,
+ )
 import ScriptHs.Version (
+    TagStyle (NotebookTag),
     newerVersionWarning,
     scripthsVersionText,
+    stampVersion,
     tagStyleFor,
     tagVersion,
  )
@@ -30,30 +60,146 @@ import ScriptHs.Version (
 main :: IO ()
 main = do
     raw <- getArgs
+    let wantJson = "--json" `elem` raw
     case parseArgs raw of
-        Left err -> hPutStrLn stderr ("scripths: " ++ err) >> usage
+        Left err ->
+            if wantJson
+                then dieInvalidJson err
+                else do
+                    hPutStrLn stderr ("scripths: " ++ err)
+                    hPutStrLn stderr "Run 'scripths --help' for usage."
+                    exitWith (ExitFailure 2)
         Right a
             | argVersion a -> printVersion
-            | argHelp a -> help
-            | otherwise -> case argScript a of
-                Nothing -> usage
-                Just path -> do
-                    exists <- doesFileExist path
-                    unless exists $ die (path ++ ": No such file or directory")
-                    warnIfNewer path
-                    outPath <- resolveOutput a path
-                    pkgs <- mapM resolvePackageDir (argPackages a)
-                    let opts =
-                            defaultRunOptions
-                                { roPackages = pkgs
-                                , roEnclosingProject = not (argNoLocalProject a)
-                                }
-                    let renderOpts =
-                            RenderOptions
-                                { renderCodeStyle = argCodeStyle a
-                                , renderOutputStyle = argOutputStyle a
-                                }
-                    dispatch renderOpts opts path outPath
+            | argHelp a -> helpFor (argCommand a)
+            | otherwise -> runCommand a
+
+runCommand :: Args -> IO ()
+runCommand a = case argCommand a of
+    CmdSearch mQuery -> case mQuery of
+        Nothing ->
+            dieInvalid (argJson a) "search requires a query (try 'scripths search --help')"
+        Just q -> do
+            opts <- buildRunOptions a
+            res <- searchApi opts (argLimit a) (T.pack q)
+            emitDiscovery (argJson a) res
+    CmdBrowse mMod -> case mMod of
+        Nothing ->
+            dieInvalid
+                (argJson a)
+                "browse requires a module name (try 'scripths browse --help')"
+        Just m -> do
+            opts <- buildRunOptions a
+            res <- browseModuleFiltered opts (map T.pack (argMatch a)) (T.pack m)
+            emitDiscovery (argJson a) res
+    CmdInfo mSym -> case mSym of
+        Nothing ->
+            dieInvalid
+                (argJson a)
+                "info requires a symbol name (try 'scripths info --help')"
+        Just sym -> do
+            opts <- buildRunOptions a
+            res <- infoSymbol opts (T.pack sym)
+            emitDiscovery (argJson a) res
+    CmdType mExpr -> case mExpr of
+        Nothing ->
+            dieInvalid
+                (argJson a)
+                "type requires an expression (try 'scripths type --help')"
+        Just expr -> do
+            opts <- buildRunOptions a
+            res <- typeExpr opts (T.pack expr)
+            emitDiscovery (argJson a) res
+    CmdHelp mTopic -> helpForTopic mTopic
+    CmdRun -> runExecution a
+
+runExecution :: Args -> IO ()
+runExecution a = do
+    opts <- buildRunOptions a
+    let renderOpts =
+            RenderOptions
+                { renderCodeStyle = argCodeStyle a
+                , renderOutputStyle = argOutputStyle a
+                }
+    case argEval a of
+        exprs@(_ : _) -> do
+            when (isJust (argScript a)) $
+                dieInvalid (argJson a) "cannot combine -e/--eval with a script file"
+            when (argInPlace a) $
+                dieInvalid (argJson a) "--in-place cannot be combined with -e/--eval"
+            cwd <- getCurrentDirectory
+            let syntheticPath = cwd </> "<eval>"
+                evalSource = T.intercalate "\n" (map (expandEvalImports . T.pack) exprs) <> "\n"
+                (sf, numbered) = parseScriptNumbered evalSource
+            runScriptWithMode (argJson a) opts syntheticPath sf numbered
+        [] -> case argScript a of
+            Just "-" -> runStdin a opts
+            Just "/dev/stdin" -> runStdin a opts
+            Nothing -> do
+                isTty <- hIsTerminalDevice stdin
+                if isTty
+                    then usage
+                    else runStdin a opts
+            Just path -> do
+                exists <- doesFileExist path
+                unless exists $
+                    dieInvalid (argJson a) (path ++ ": No such file or directory")
+                outPath <- resolveOutput a path
+                contents <- TIO.readFile path
+                unless (argJson a) (warnIfNewer path contents)
+                dispatch (argJson a) renderOpts opts path contents outPath
+
+runStdin :: Args -> RunOptions -> IO ()
+runStdin a opts = do
+    when (argInPlace a) $
+        dieInvalid (argJson a) "--in-place cannot be used with stdin input"
+    contents <- TIO.getContents
+    cwd <- getCurrentDirectory
+    let syntheticPath = cwd </> "<stdin>"
+        (sf, numbered) = parseScriptNumbered contents
+    runScriptWithMode (argJson a) opts syntheticPath sf numbered
+
+runScriptWithMode ::
+    Bool -> RunOptions -> FilePath -> ScriptFile -> [(Int, Line)] -> IO ()
+runScriptWithMode asJson opts path sf numbered
+    | asJson = do
+        res <- executeScript opts path sf numbered
+        TIO.putStrLn (encodeRunResultJson res)
+        exitForCode (rrExitCode res)
+    | otherwise = runScript opts path sf numbered
+
+buildRunOptions :: Args -> IO RunOptions
+buildRunOptions a = do
+    pkgs <- nub . concat <$> mapM (resolvePackageDir (argJson a)) (argPackages a)
+    let importPolicy =
+            defaultImportPolicy
+                { ipAllowRemote = not (argNoRemoteImports a)
+                , ipRequirePin = argFrozen a
+                , ipOffline = argOffline a
+                , ipRefresh = argRefreshImports a
+                }
+    pure
+        defaultRunOptions
+            { roPackages = pkgs
+            , roExtraDeps = map T.pack (argDeps a)
+            , roEnclosingProject = not (argNoLocalProject a)
+            , roImportPolicy = importPolicy
+            , roTimeoutMs = argTimeoutMs a
+            , roMaxOutputBytes = argMaxOutputBytes a
+            , roOffline = argOffline a
+            , roStrict = argStrict a || argJson a
+            , roVerbose = argVerbose a
+            }
+
+emitDiscovery :: Bool -> DiscoveryResult -> IO ()
+emitDiscovery asJson res = do
+    if asJson
+        then TIO.putStrLn (encodeDiscoveryJson res)
+        else
+            if drExitCode res == 0
+                then TIO.putStr (renderDiscoveryText res)
+                else TIO.hPutStr stderr (renderDiscoveryText res)
+    exitForCode (drExitCode res)
 
 {- | Resolve the output destination, honouring @--in-place@: write back over the
 notebook itself. In-place is only meaningful for notebooks (the @.ghci@\/@.hs@
@@ -62,40 +208,109 @@ path streams to stdout) and conflicts with an explicit @-o@.
 resolveOutput :: Args -> FilePath -> IO (Maybe FilePath)
 resolveOutput a path
     | argInPlace a && isJust (argOutput a) =
-        die "--in-place cannot be combined with -o/--output"
+        dieInvalid (argJson a) "--in-place cannot be combined with -o/--output"
+    | argInPlace a && argCodeStyle a == RemoveCode =
+        dieInvalid
+            (argJson a)
+            "--in-place cannot be combined with --code-style=remove (would delete source code blocks)"
     | argInPlace a =
         if isNotebook path
             then pure (Just path)
-            else die "--in-place only applies to .md/.markdown notebooks"
+            else dieInvalid (argJson a) "--in-place only applies to .md/.markdown notebooks"
     | otherwise = pure (argOutput a)
 
 isNotebook :: FilePath -> Bool
 isNotebook path = takeExtension path `elem` [".md", ".markdown"]
 
+{- | In @-e@ expressions, users often write @import qualified DataFrame as D; D.empty@
+on one line. GHCi rejects @;@ after an @import@ declaration, so split leading
+@import ...;@ segments into separate lines while leaving other semicolons intact.
+-}
+expandEvalImports :: T.Text -> T.Text
+expandEvalImports = T.intercalate "\n" . go . T.stripStart
+  where
+    go t
+        | "import " `T.isPrefixOf` t || "import\t" `T.isPrefixOf` t =
+            case T.breakOn ";" t of
+                (imp, rest)
+                    | not (T.null rest) ->
+                        T.stripEnd imp : go (T.stripStart (T.drop 1 rest))
+                _ -> [t]
+        | otherwise = [t]
+
 dispatch ::
-    RenderOptions -> RunOptions -> FilePath -> Maybe FilePath -> IO ()
-dispatch renderOpts opts path outputPath =
+    Bool ->
+    RenderOptions ->
+    RunOptions ->
+    FilePath ->
+    T.Text ->
+    Maybe FilePath ->
+    IO ()
+dispatch asJson renderOpts opts path contents outputPath =
     case takeExtension path of
-        ".md" -> runNotebook renderOpts opts path outputPath
-        ".markdown" -> runNotebook renderOpts opts path outputPath
+        ".md" -> dispatchNotebook asJson renderOpts opts path contents outputPath
+        ".markdown" -> dispatchNotebook asJson renderOpts opts path contents outputPath
         _ -> do
-            contents <- TIO.readFile path
             let (sf, numbered) = parseScriptNumbered contents
-            runScript opts path sf numbered
+            runScriptWithMode asJson opts path sf numbered
 
--- | Resolve a @--package@ dir to absolute, requiring a package root (a @.cabal@).
-resolvePackageDir :: FilePath -> IO FilePath
-resolvePackageDir dir = do
-    path <- makeAbsolute dir
-    isDir <- doesDirectoryExist path
-    unless isDir (die ("--package: not a directory: " ++ path))
-    cabals <- filter ((== ".cabal") . takeExtension) <$> listDirectory path
-    when (null cabals) $
-        die ("--package: no .cabal file in " ++ path ++ " (expected a package root)")
-    pure path
+dispatchNotebook ::
+    Bool ->
+    RenderOptions ->
+    RunOptions ->
+    FilePath ->
+    T.Text ->
+    Maybe FilePath ->
+    IO ()
+dispatchNotebook asJson renderOpts opts path rawContents outputPath
+    | asJson = do
+        let contents = stripBom rawContents
+        case validatePortableNotebook contents of
+            Left reasons ->
+                dieInvalidJson
+                    ("unsupported replay feature: " ++ T.unpack (T.intercalate "; " reasons))
+            Right () -> do
+                (res, outputMd) <- executeNotebook renderOpts opts path contents
+                when (rrExitCode res == 0) $
+                    case outputPath of
+                        Nothing -> pure ()
+                        Just out -> writeFileAtomic out (stampVersion NotebookTag outputMd)
+                TIO.putStrLn (encodeRunResultJson res)
+                exitForCode (rrExitCode res)
+    | otherwise = runNotebookContents renderOpts opts path rawContents outputPath
 
-die :: String -> IO a
-die msg = hPutStrLn stderr ("scripths: " ++ msg) >> exitFailure
+{- | Resolve a @--package@\/@--project@ dir or @cabal.project@ file to one or
+more absolute package root directories.
+-}
+resolvePackageDir :: Bool -> FilePath -> IO [FilePath]
+resolvePackageDir asJson dir = do
+    res <- resolvePackageTarget dir
+    case res of
+        Left err -> dieInvalid asJson err
+        Right dirs -> pure dirs
+
+exitForCode :: Int -> IO ()
+exitForCode 0 = pure ()
+exitForCode c = exitWith (ExitFailure c)
+
+dieInvalid :: Bool -> String -> IO a
+dieInvalid True msg = dieInvalidJson msg
+dieInvalid False msg = hPutStrLn stderr ("scripths: " ++ msg) >> exitWith (ExitFailure 2)
+
+dieInvalidJson :: String -> IO a
+dieInvalidJson msg = do
+    let res =
+            RunResult
+                { rrStatus = RunInfraError
+                , rrExitCode = 2
+                , rrPackages = []
+                , rrCells = []
+                , rrDurationMs = 0
+                , rrTruncated = False
+                , rrError = Just (T.pack msg)
+                }
+    TIO.putStrLn (encodeRunResultJson res)
+    exitWith (ExitFailure 2)
 
 -- | Print @\<prog\> \<version\>@ to stdout, exit success.
 printVersion :: IO ()
@@ -104,56 +319,176 @@ printVersion = do
     putStrLn (prog ++ " " ++ T.unpack scripthsVersionText)
     exitSuccess
 
-{- | Warn (to stderr, then continue) if the file's first-line version tag
-declares a scripths newer than this binary — its syntax may not fully parse.
--}
-warnIfNewer :: FilePath -> IO ()
-warnIfNewer path = do
-    contents <- TIO.readFile path
+warnIfNewer :: FilePath -> T.Text -> IO ()
+warnIfNewer path contents =
     case tagVersion (tagStyleFor path) contents >>= newerVersionWarning of
         Just w -> hPutStrLn stderr ("scripths: warning: " ++ T.unpack w)
         Nothing -> pure ()
 
--- | Full help, to stdout, exit success.
-help :: IO ()
-help = getProgName >>= putStr . helpText >> exitSuccess
+helpFor :: Command -> IO ()
+helpFor CmdRun = getProgName >>= putStr . helpText >> exitSuccess
+helpFor (CmdSearch _) = putStr searchHelpText >> exitSuccess
+helpFor (CmdBrowse _) = putStr browseHelpText >> exitSuccess
+helpFor (CmdInfo _) = putStr infoHelpText >> exitSuccess
+helpFor (CmdType _) = putStr typeHelpText >> exitSuccess
+helpFor (CmdHelp mTopic) = helpForTopic mTopic
 
--- | Synopsis + a parse-error hint, to stderr, exit failure.
+helpForTopic :: Maybe String -> IO ()
+helpForTopic Nothing = getProgName >>= putStr . helpText >> exitSuccess
+helpForTopic (Just topic) = case topic of
+    "search" -> putStr searchHelpText >> exitSuccess
+    "browse" -> putStr browseHelpText >> exitSuccess
+    "info" -> putStr infoHelpText >> exitSuccess
+    "type" -> putStr typeHelpText >> exitSuccess
+    "directives" -> putStr directivesHelpText >> exitSuccess
+    "imports" -> putStr directivesHelpText >> exitSuccess
+    "notebooks" -> putStr notebooksHelpText >> exitSuccess
+    _ -> do
+        hPutStrLn
+            stderr
+            ( "scripths: unknown help topic '"
+                ++ topic
+                ++ "' (topics: search, browse, info, type, directives, notebooks)"
+            )
+        exitWith (ExitFailure 2)
+
 usage :: IO ()
-usage = getProgName >>= hPutStrLn stderr . helpText >> exitFailure
+usage = getProgName >>= hPutStrLn stderr . helpText >> exitWith (ExitFailure 2)
 
 helpText :: String -> String
 helpText prog =
     unlines
-        [ "Usage: " ++ prog ++ " [OPTIONS] <script>"
+        [ "Usage: " ++ prog ++ " [OPTIONS] [<script> | - | -e EXPR ...]"
+        , "       " ++ prog ++ " <search|browse|info|type|help> [QUERY] [OPTIONS]"
         , ""
-        , "Run a .ghci/.hs script, or a .md/.markdown notebook (rendering each"
-        , "code block's output inline)."
+        , "Run Haskell scripts, stdin, or Markdown notebooks, and inspect package APIs."
+        , ""
+        , "Commands (run '"
+            ++ prog
+            ++ " <cmd> --help' or '"
+            ++ prog
+            ++ " help <topic>' for examples):"
+        , "  search <QUERY>       search exported symbols by name, intent, or type"
+        , "  browse <MODULE>      list all exports of a module (compact 1-line signatures)"
+        , "  info   <SYMBOL>      inspect a symbol's type, definition, and instances"
+        , "  type   <EXPR>        infer the type of an expression"
+        , "  help   [TOPIC]       detailed help (topics: search, browse, info, type, directives, notebooks)"
+        , ""
+        , "Quick examples:"
+        , "  "
+            ++ prog
+            ++ " -d text -e 'import qualified Data.Text as T' -e 'T.length \"hi\"'"
+        , "  "
+            ++ prog
+            ++ " -p ./my-project <<'EOF'   # stdin/eval :import resolves from CWD"
+        , "  " ++ prog ++ " search 'valueCounts' -d dataframe"
+        , "  " ++ prog ++ " --json --timeout 30s solve.ghci"
+        , ""
+        , "Core options:"
+        , "  -e, --eval EXPR            evaluate expression/line (repeatable; runs in order)"
+        , "  -d, --dep PKG              add Cabal dependency (repeatable)"
+        , "  -p, --package, --project P add local package dir or cabal.project (repeatable)"
+        , "  --json / --strict          JSON output (schema_version: 1) / fail on any cell error"
+        , "  --timeout DUR              abort after DUR (e.g. 30s, 500ms, 2m)"
+        , "  --max-output SIZE          cap output per stream (e.g. 16KB, 1MB)"
+        , "  --offline / --verbose      disable network fetches / log resolution & build steps"
+        , "  --no-local-project         do not auto-include enclosing cabal project"
+        , "  -o FILE / -i, --in-place   notebook output / atomic in-place refresh (see: help notebooks)"
+        , "  -h, --help / -v, --version show help / version"
+        , ""
+        , "Exit codes: 0 ok | 1 compile/runtime | 2 bad args | 3 toolchain/import | 124 timeout"
+        ]
+
+searchHelpText :: String
+searchHelpText =
+    unlines
+        [ "Usage: scripths search <QUERY> [-d PKG] [-p DIR] [--limit N] [--json]"
+        , ""
+        , "Search exported symbols by name, intent words, or type signature."
+        , "Returns up to 5 ranked hits by default (override with --limit N)."
+        , ""
+        , "Examples:"
+        , "  scripths search 'valueCounts' -d dataframe"
+        , "  scripths search 'Expr a -> DataFrame -> [(a, Int)]' -d dataframe"
+        , "  scripths search 'batch' -p ./orchard --limit 10"
+        ]
+
+browseHelpText :: String
+browseHelpText =
+    unlines
+        [ "Usage: scripths browse <MODULE> [-m|--match REGEX] [-d PKG] [-p DIR] [--json]"
+        , ""
+        , "List symbols exported by MODULE with compact 1-line type signatures"
+        , "and a ready-to-use qualified import line."
         , ""
         , "Options:"
-        , "  -o FILE, --output=FILE   write notebook output to FILE"
-        , "  -i, --in-place           rewrite the notebook in place (overwrite <script>)"
-        , "  -p DIR, --package DIR     add a local package dir (also --package=DIR)"
-        , "  --no-local-project        do not auto-include the enclosing cabal project"
-        , "  -h, --help                show this help"
-        , "  -v, --version             show the scripths version"
-        , "  --code-style=display|remove    control how code fences should appear after processing (default: display)"
-        , "  --output-style=quoted|raw      control how evaluated output is rendered (default: quoted)"
+        , "  -m, --match REGEX    filter exports by symbol name using a case-insensitive"
+        , "                       grep-like regex (., *, +, ?, |, (), [], ^, $; repeatable;"
+        , "                       keeps headers, full signatures, and docs)"
         , ""
-        , "Files may carry a first-line version tag recording the scripths that wrote"
-        , "them ('-- scripths: X' in scripts, '<!-- scripths: X -->' in notebooks); a"
-        , "file declaring a newer scripths than this binary is run with a warning."
+        , "Examples:"
+        , "  scripths browse DataFrame -d dataframe"
+        , "  scripths browse DataFrame -p ../dataframe --match '^(fold|unnest|explode|derive)'"
+        , "  scripths browse DataFrame -p ../dataframe -m '(un)?group'"
+        , "  scripths browse Orchard.Batch -p ./orchard --json"
+        ]
+
+infoHelpText :: String
+infoHelpText =
+    unlines
+        [ "Usage: scripths info <SYMBOL> [-d PKG] [-p DIR] [--json]"
         , ""
-        , "In-script directives (lines beginning '-- cabal:'):"
+        , "Inspect a symbol's type, data/class definition, instances, and package origin."
+        , "Prefer this over writing throwaway :i scripts."
+        , ""
+        , "Examples:"
+        , "  scripths info DataFrame.valueCounts -d dataframe"
+        , "  scripths info DataFrame.Internal.Grouping.Partition.GroupedDataFrame -p ../dataframe"
+        ]
+
+typeHelpText :: String
+typeHelpText =
+    unlines
+        [ "Usage: scripths type <EXPR> [-d PKG] [-p DIR] [--json]"
+        , ""
+        , "Infer the type of a Haskell expression in the active environment."
+        , "Prefer this over writing throwaway :t scripts. Use '--' before expressions starting with '-'."
+        , ""
+        , "Examples:"
+        , "  scripths type 'DataFrame.valueCounts' -d dataframe"
+        , "  scripths type 'Orchard.Batch.packAll [1,2,3 :: Int]' -p ./orchard"
+        , "  scripths type -- '-1 + 2'"
+        ]
+
+directivesHelpText :: String
+directivesHelpText =
+    unlines
+        [ "In-script directives:"
+        , ""
+        , "Cabal metadata (lines beginning '-- cabal:'):"
         , "  -- cabal: build-depends: pkg1, pkg2"
         , "  -- cabal: default-extensions: OverloadedStrings, LambdaCase"
         , "  -- cabal: ghc-options: -Wall"
-        , "  -- cabal: packages: ../sibling-pkg        (extra local package dirs)"
+        , "  -- cabal: packages: ../sibling-pkg"
         , "  -- cabal: source-repository-package: <git-url> <ref> [subdir]"
-        , "  -- cabal: extra-lib-dirs: /opt/lib         (native library search paths)"
-        , "  -- cabal: extra-include-dirs: /opt/include (C header search paths)"
+        , "  -- cabal: allow-newer: pkg:dep"
         , ""
-        , "Each code block should end in a single bare expression to be auto-printed;"
-        , "a block ending in a '<-' bind prints nothing — repeat the bound name on a"
-        , "final line to print it."
+        , "Static module imports:"
+        , "  :import <path-or-url>[#<Fragment>] as <Mod> [sha256:<64-hex>]"
+        , "  - Relative paths resolve against the script's directory (or CWD for stdin/-e)."
+        , "  - Remote import policy flags: --frozen | --refresh-imports | --no-remote-imports"
+        ]
+
+notebooksHelpText :: String
+notebooksHelpText =
+    unlines
+        [ "Markdown notebook options:"
+        , "  -o FILE, --output=FILE         write rendered notebook output to FILE"
+        , "  -i, --in-place                 rewrite the Markdown notebook in place (atomic)"
+        , "  --code-style=display|remove    code fence style (default: display)"
+        , "  --output-style=quoted|raw      output block style (default: quoted)"
+        , "  --strict                       fail on any cell error; reject non-portable features"
+        , ""
+        , "Example:"
+        , "  scripths -i report.md"
         ]
